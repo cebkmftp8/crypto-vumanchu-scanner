@@ -1,4 +1,14 @@
-ATION
+import os
+import time
+import logging
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+import pandas as pd
+import requests
+
+# ==============================================================================
+# CONFIGURATION
 # ==============================================================================
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -11,17 +21,7 @@ WT_AVG_LEN = 12      # n2
 WT_SMA_LEN = 4       # wt2 smoothing
 UPPER_THRESHOLD = 45.0
 LOWER_THRESHOLD = -45.0
-import os
-import time
-import logging
-from typing import Dict, List, Optional, Set, Tuple
 
-import numpy as np
-import pandas as pd
-import requests
-
-# ==============================================================================
-# CONFIGUR
 # Scanning & Rate Limit Settings
 UNIVERSE_SIZE = 100
 REQUEST_DELAY_SECONDS = 2.5 if COINGECKO_API_KEY else 6.0
