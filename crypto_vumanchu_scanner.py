@@ -708,11 +708,10 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     mfi_line = _format_zero_line_status("Money Flow", signal["mfi_status"], is_short)
 
     return (
-        f"{emoji} <b>{direction} ({timeframe})</b>\n"
+        f"{emoji} <b>{coin_name} ({coin_symbol}) — {direction}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Coin:</b> {coin_name} ({coin_symbol})\n"
         f'<b>Chart:</b> <a href="{tv_app_url}">📱 App ({html.escape(tv_symbol)})</a> | '
-        f'<a href="{tv_web_url}">🖥️ {timeframe} Web</a>\n'
+        f'<a href="{tv_web_url}">🖥️ Web</a>\n'
         f"<b>Price:</b> {price_str}\n"
         f"──────────────────\n"
         f"<b>Current Readings:</b>\n"
