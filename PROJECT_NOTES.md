@@ -22,9 +22,15 @@ An automated Python scanner scheduled via GitHub Actions that scans the exact **
   - **VuManChu VWAP (`wt1 - wt2`):** Oscillates around `0` (neutral); alerts show value, above/below `0`, slope (`↑`/`↓`), and recent zero-line crosses.
   - **VuManChu Money Flow (`SMA(((close - open) / (high - low)) * 150, 60) - 2.5`):** Green above `0`, red below `0`; alerts show value, side of `0`, slope, and recent zero-line crosses.
   - Optional toggles `REQUIRE_VWAP_CROSS` and `REQUIRE_MFI_ALIGNED` default to `False` (info-only) so 4H alerts stay steady rather than getting starved by the slower 60-candle (10-day) Money Flow SMA.
-- **Confluence Rule:** `CONFLUENCE_WINDOW_HOURS = 12` (`3` closed candles on 4H) with `REQUIRE_FULL_CONFLUENCE = True` by default—fires once on the first closed 4H candle where all 3 core indicators have hit their barriers within the last 12 hours (catches lagging indicators without repeat spam).
+- **Fixed Range Volume Profile (`VAH`, `POC`, `VAL`):**
+  - Built directly from BloFin/OKX 4H candle volume (`VP_BINS = 50`, `70%` Value Area).
+  - Supports three range modes via `VP_RANGE_MODE`: `"prev_week"` (default — completed Mon–Sun UTC week), `"rolling"` (`VP_ROLLING_CANDLES = 180` / 30 days), and `"swing"` (auto-anchored from recent major swing high/low).
+  - **Hard Filter (`REQUIRE_VP_FILTER = True`, `VP_BUFFER_PCT = 1.5`):** Requires price to be at/below `VAL + 1.5%` for Buy Watch or at/above `VAH - 1.5%` for Short Watch, filtering out mid-range Value Area chop while catching SFP sweeps.
+- **Setup Confluence Score (`0–100%`, Grades `A+` / `A` / `B` / `C`):**
+  - Transparent 100-point confluence rating across WaveTrend (`20`), RSI (`15`), Stoch RSI (`15`), VWAP (`15`), Money Flow (`15`), and Volume Profile location (`20`).
+- **Confluence Rule:** `CONFLUENCE_WINDOW_HOURS = 12` (`3` closed candles on 4H) with `REQUIRE_FULL_CONFLUENCE = True` by default—fires once on the first closed 4H candle where all 3 core indicators have hit their barriers within the last 12 hours (and Volume Profile passes).
 - **Timeframe:** 4H only
-- **Manual Charting Context:** Used alongside TradingView (logarithmic charts), VuManChu VWAP & Money Flow, RSI divergences, Bitcoin Open Interest, and Swing Failure Patterns (SFPs).
+- **Manual Charting Context:** Used alongside TradingView (logarithmic charts), VuManChu VWAP & Money Flow, Fixed Range Volume Profile, RSI divergences, Bitcoin Open Interest, and Swing Failure Patterns (SFPs).
 
 ## How to Work With Me (For the AI Agent)
 - I am learning Python and Pine Script from scratch—explain *why* a change works, not just the final code.

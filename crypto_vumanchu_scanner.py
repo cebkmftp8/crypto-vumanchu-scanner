@@ -46,6 +46,14 @@ REQUIRE_FULL_CONFLUENCE = True     # True = all 3 core indicators must hit withi
 REQUIRE_VWAP_CROSS = False         # True = also require VuManChu VWAP (wt1 - wt2) to cross 0 in signal direction within window
 REQUIRE_MFI_ALIGNED = False        # True = also require Money Flow on matching side of 0 (green for Buy, red for Short)
 
+# Volume Profile (Fixed Range VAH / POC / VAL) Settings
+VP_RANGE_MODE = "prev_week"        # "prev_week" (Mon-Sun UTC), "rolling" (last N candles), or "swing" (auto swing range)
+VP_ROLLING_CANDLES = 180           # Used when VP_RANGE_MODE == "rolling" (180 x 4H = 30 days)
+VP_BINS = 50                       # Horizontal price buckets across the range
+VP_VALUE_AREA_PCT = 0.70           # 70% Value Area (TradingView standard)
+REQUIRE_VP_FILTER = True           # True = require price at/beyond VAL (Buy) or VAH (Short) within buffer
+VP_BUFFER_PCT = 1.5                # % buffer inside Value Area (allows near-VAL / near-VAH entries)
+
 # Exchange & Rate Limit Settings (No API keys required)
 BLOFIN_REQUEST_DELAY_SECONDS = 0.25
 OKX_REQUEST_DELAY_SECONDS = 0.25
@@ -210,16 +218,22 @@ def fetch_blofin_instruments() -> Dict[str, str]:
 
 
 def _parse_closed_candles(raw_rows: List) -> Optional[pd.DataFrame]:
-    """Parse exchange candle arrays (BloFin/OKX format) into a sorted closed-candle OHLC DataFrame."""
-    closed_rows = [
-        [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])]
-        for r in raw_rows
-        if len(r) >= 9 and str(r[8]) == "1"
-    ]
+    """Parse exchange candle arrays (BloFin/OKX format) into a sorted closed-candle OHLCV DataFrame."""
+    closed_rows = []
+    for r in raw_rows:
+        if len(r) < 9 or str(r[8]) != "1":
+            continue
+        vol_base = float(r[6]) if r[6] not in (None, "") else 0.0
+        vol_contracts = float(r[5]) if r[5] not in (None, "") else 0.0
+        volume = vol_base if vol_base > 0.0 else vol_contracts
+        closed_rows.append(
+            [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), volume]
+        )
+
     if len(closed_rows) < 40:
         return None
 
-    df = pd.DataFrame(closed_rows, columns=["timestamp", "open", "high", "low", "close"])
+    df = pd.DataFrame(closed_rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
     df.set_index("timestamp", inplace=True)
     df.sort_index(inplace=True)
@@ -491,6 +505,269 @@ def _zero_line_status(
     }
 
 
+def _select_vp_range(closed: pd.DataFrame, mode: str = VP_RANGE_MODE) -> Tuple[pd.DataFrame, str]:
+    """Select the candle window for Fixed Range Volume Profile according to VP_RANGE_MODE."""
+    if mode == "prev_week" and isinstance(closed.index, pd.DatetimeIndex):
+        last_ts = closed.index[-1]
+        curr_week_start = (last_ts - pd.Timedelta(days=last_ts.weekday())).normalize()
+        prev_week_start = curr_week_start - pd.Timedelta(days=7)
+        prev_week_df = closed[(closed.index >= prev_week_start) & (closed.index < curr_week_start)]
+        if len(prev_week_df) >= 6 and float(prev_week_df["volume"].sum()) > 0.0:
+            return prev_week_df, "Prev Week"
+        fallback = closed.iloc[-min(len(closed), 42):]
+        return fallback, "Last 7D"
+
+    if mode == "swing":
+        lookback = closed.iloc[-min(len(closed), VP_ROLLING_CANDLES):]
+        high_pos = int(np.argmax(lookback["high"].to_numpy(dtype=float)))
+        low_pos = int(np.argmin(lookback["low"].to_numpy(dtype=float)))
+        anchor_pos = min(high_pos, low_pos)
+        # Ensure at least 18 closed 4H candles (~3 days) so the Value Area is meaningful
+        max_anchor = max(0, len(lookback) - 18)
+        anchor_pos = min(anchor_pos, max_anchor)
+        swing_df = lookback.iloc[anchor_pos:]
+        days = max(1, round(len(swing_df) * 4 / 24))
+        return swing_df, f"{days}D Swing"
+
+    # Default / "rolling" mode
+    rolling_df = closed.iloc[-min(len(closed), VP_ROLLING_CANDLES):]
+    days = max(1, round(len(rolling_df) * 4 / 24))
+    return rolling_df, f"{days}D Rolling"
+
+
+def calculate_volume_profile(
+    closed: pd.DataFrame,
+    mode: str = VP_RANGE_MODE,
+    num_bins: int = VP_BINS,
+    value_area_pct: float = VP_VALUE_AREA_PCT,
+) -> Optional[Dict]:
+    """
+    Compute Fixed Range Volume Profile (VAL, POC, VAH) over the selected range.
+    Distributes each candle's volume proportionally across price bins overlapping [low, high],
+    then expands outward from the POC until 70% of total volume is captured.
+    """
+    if "volume" not in closed.columns or len(closed) < 6:
+        return None
+
+    range_df, label = _select_vp_range(closed, mode=mode)
+    if len(range_df) < 6:
+        return None
+
+    lows = range_df["low"].to_numpy(dtype=float)
+    highs = range_df["high"].to_numpy(dtype=float)
+    closes = range_df["close"].to_numpy(dtype=float)
+    vols = range_df["volume"].to_numpy(dtype=float)
+
+    price_min = float(np.nanmin(lows))
+    price_max = float(np.nanmax(highs))
+    total_vol = float(np.nansum(vols))
+    if not np.isfinite(price_min) or not np.isfinite(price_max) or price_max <= price_min or total_vol <= 0.0:
+        return None
+
+    bin_edges = np.linspace(price_min, price_max, num_bins + 1)
+    bin_vols = np.zeros(num_bins, dtype=float)
+
+    for lo, hi, cl, vol in zip(lows, highs, closes, vols):
+        if not np.isfinite(vol) or vol <= 0.0:
+            continue
+        if hi <= lo:
+            idx = int(np.searchsorted(bin_edges, cl, side="right") - 1)
+            idx = max(0, min(num_bins - 1, idx))
+            bin_vols[idx] += vol
+            continue
+
+        overlaps = np.minimum(bin_edges[1:], hi) - np.maximum(bin_edges[:-1], lo)
+        overlaps = np.maximum(overlaps, 0.0)
+        span = float(overlaps.sum())
+        if span > 0.0:
+            bin_vols += vol * (overlaps / span)
+
+    profile_total = float(bin_vols.sum())
+    if profile_total <= 0.0:
+        return None
+
+    poc_idx = int(np.argmax(bin_vols))
+    poc = 0.5 * (float(bin_edges[poc_idx]) + float(bin_edges[poc_idx + 1]))
+
+    low_idx = poc_idx
+    high_idx = poc_idx
+    cum_vol = float(bin_vols[poc_idx])
+    target_vol = profile_total * value_area_pct
+
+    while cum_vol < target_vol and (low_idx > 0 or high_idx < num_bins - 1):
+        up_vol = float(bin_vols[high_idx + 1]) if high_idx + 1 < num_bins else -1.0
+        down_vol = float(bin_vols[low_idx - 1]) if low_idx - 1 >= 0 else -1.0
+        if up_vol >= down_vol:
+            high_idx += 1
+            cum_vol += up_vol
+        else:
+            low_idx -= 1
+            cum_vol += down_vol
+
+    return {
+        "val": float(bin_edges[low_idx]),
+        "poc": poc,
+        "vah": float(bin_edges[high_idx + 1]),
+        "label": label,
+        "candles": len(range_df),
+    }
+
+
+def _evaluate_vp_position(
+    price: float,
+    vp: Optional[Dict],
+    is_short: bool,
+    buffer_pct: float = VP_BUFFER_PCT,
+) -> Optional[Dict]:
+    """Evaluate where price sits relative to VAH/VAL and whether it passes the At-or-Beyond filter."""
+    if vp is None:
+        return None
+
+    val = vp["val"]
+    poc = vp["poc"]
+    vah = vp["vah"]
+    if val <= 0.0 or vah <= 0.0:
+        return None
+
+    if is_short:
+        threshold = vah * (1.0 - buffer_pct / 100.0)
+        passes = price >= threshold
+        pct_from_vah = ((price - vah) / vah) * 100.0
+        if price > vah:
+            zone = "beyond"
+            position_text = f"Above VAH ({pct_from_vah:+.1f}%)"
+            beyond_pct = pct_from_vah
+        elif price >= threshold:
+            zone = "near"
+            position_text = f"Near VAH ({pct_from_vah:+.1f}%)"
+            beyond_pct = 0.0
+        elif price >= val:
+            zone = "inside"
+            position_text = f"Inside Value Area ({pct_from_vah:+.1f}% to VAH)"
+            beyond_pct = 0.0
+        else:
+            zone = "opposite"
+            pct_from_val = ((price - val) / val) * 100.0
+            position_text = f"Below VAL ({pct_from_val:+.1f}%)"
+            beyond_pct = 0.0
+    else:
+        threshold = val * (1.0 + buffer_pct / 100.0)
+        passes = price <= threshold
+        pct_from_val = ((price - val) / val) * 100.0
+        if price < val:
+            zone = "beyond"
+            position_text = f"Below VAL ({pct_from_val:+.1f}%)"
+            beyond_pct = abs(pct_from_val)
+        elif price <= threshold:
+            zone = "near"
+            position_text = f"Near VAL ({pct_from_val:+.1f}%)"
+            beyond_pct = 0.0
+        elif price <= vah:
+            zone = "inside"
+            position_text = f"Inside Value Area ({pct_from_val:+.1f}% to VAL)"
+            beyond_pct = 0.0
+        else:
+            zone = "opposite"
+            pct_from_vah = ((price - vah) / vah) * 100.0
+            position_text = f"Above VAH ({pct_from_vah:+.1f}%)"
+            beyond_pct = 0.0
+
+    return {
+        "val": val,
+        "poc": poc,
+        "vah": vah,
+        "label": vp["label"],
+        "passes": passes,
+        "zone": zone,
+        "beyond_pct": beyond_pct,
+        "position_text": position_text,
+    }
+
+
+def calculate_setup_score(
+    wt_status: Dict,
+    rsi_status: Dict,
+    stoch_status: Dict,
+    vwap_status: Dict,
+    mfi_status: Dict,
+    vp_status: Optional[Dict],
+    is_short: bool,
+) -> Tuple[int, str]:
+    """
+    Calculate a transparent 0-100% Setup Confluence Score + Grade (A+ / A / B / C)
+    across all 6 strategy pillars: WaveTrend (20), RSI (15), Stoch RSI (15),
+    VWAP (15), Money Flow (15), and Volume Profile VAH/VAL (20).
+    """
+    score = 0
+
+    # 1. VuManChu WaveTrend (0-20 pts)
+    if wt_status["hit"]:
+        score += 10
+        score += 5 if wt_status["in_zone"] else 2
+        wt_extreme = wt_status["hit_value"] if wt_status["hit_value"] is not None else wt_status["current"]
+        if abs(wt_extreme) >= 60.0 or abs(wt_status["current"]) >= 60.0:
+            score += 5
+
+    # 2. RSI (14) (0-15 pts)
+    if rsi_status["hit"]:
+        score += 8
+        if rsi_status["in_zone"]:
+            score += 4
+        rsi_val = rsi_status["hit_value"] if rsi_status["hit_value"] is not None else rsi_status["current"]
+        if (is_short and rsi_val >= 75.0) or (not is_short and rsi_val <= 25.0):
+            score += 3
+
+    # 3. Stochastic RSI (K) (0-15 pts)
+    if stoch_status["hit"]:
+        score += 8
+        if stoch_status["in_zone"]:
+            score += 4
+        stoch_val = stoch_status["hit_value"] if stoch_status["hit_value"] is not None else stoch_status["current"]
+        if (is_short and stoch_val >= 90.0) or (not is_short and stoch_val <= 10.0):
+            score += 3
+
+    # 4. Market Cipher VWAP (0-15 pts)
+    desired_slope = "falling" if is_short else "rising"
+    if vwap_status["current"] is not None:
+        if vwap_status["crossed_now"] or vwap_status["crossed_in_window"]:
+            score += 15
+        elif vwap_status["slope"] == desired_slope:
+            score += 10
+        elif vwap_status["aligned"]:
+            score += 5
+
+    # 5. Market Cipher Money Flow (0-15 pts)
+    if mfi_status["current"] is not None:
+        if mfi_status["aligned"] and (
+            mfi_status["crossed_now"] or mfi_status["crossed_in_window"] or mfi_status["slope"] == desired_slope
+        ):
+            score += 15
+        elif mfi_status["aligned"] or mfi_status["slope"] == desired_slope:
+            score += 10
+
+    # 6. Volume Profile VAH / VAL (0-20 pts)
+    if vp_status is not None:
+        if vp_status["zone"] == "near" or (vp_status["zone"] == "beyond" and vp_status["beyond_pct"] <= 3.0):
+            score += 20
+        elif vp_status["zone"] == "beyond":
+            score += 14
+        elif vp_status["zone"] == "inside":
+            score += 5
+    else:
+        score += 10
+
+    score = max(0, min(100, int(score)))
+    if score >= 85:
+        grade = "A+"
+    elif score >= 75:
+        grade = "A"
+    elif score >= 60:
+        grade = "B"
+    else:
+        grade = "C"
+    return score, grade
+
+
 def check_confluence_signals(
     df: pd.DataFrame,
     timeframe_hours: int = 4,
@@ -500,6 +777,8 @@ def check_confluence_signals(
     Detect BUY WATCH and SHORT WATCH signals on closed candles using a rolling lookback window.
     - When REQUIRE_FULL_CONFLUENCE is True: fires once on the first closed candle where all 3
       core indicators (VuManChu ±45, Stoch RSI 20/80, RSI 30/70) have hit within CONFLUENCE_WINDOW_HOURS.
+    - When REQUIRE_VP_FILTER is True: also requires price to be at/beyond VAL (Buy) or VAH (Short)
+      within VP_BUFFER_PCT on the active Fixed Range Volume Profile.
     - Optional filters REQUIRE_VWAP_CROSS and REQUIRE_MFI_ALIGNED can tighten triggers further;
       when False, VWAP and Money Flow are reported as neutral-zone context in Telegram alerts.
     """
@@ -518,6 +797,9 @@ def check_confluence_signals(
     curr_window = closed.iloc[-lookback_candles:]
     prev_window = closed.iloc[-(lookback_candles + 1):-1]
 
+    curr_vp = calculate_volume_profile(closed, mode=VP_RANGE_MODE)
+    prev_vp = calculate_volume_profile(closed.iloc[:-1], mode=VP_RANGE_MODE)
+
     signals: List[Dict] = []
 
     configs = [
@@ -531,6 +813,11 @@ def check_confluence_signals(
         curr_vwap_cross_mask = vwap_cross_full.iloc[-lookback_candles:]
         prev_vwap_cross_mask = vwap_cross_full.iloc[-(lookback_candles + 1):-1]
         curr_mfi_cross_mask = mfi_cross_full.iloc[-lookback_candles:]
+
+        curr_vp_status = _evaluate_vp_position(float(curr["close"]), curr_vp, is_short, buffer_pct=VP_BUFFER_PCT)
+        prev_vp_status = _evaluate_vp_position(float(prev["close"]), prev_vp, is_short, buffer_pct=VP_BUFFER_PCT)
+        curr_vp_ok = True if curr_vp_status is None else curr_vp_status["passes"]
+        prev_vp_ok = True if prev_vp_status is None else prev_vp_status["passes"]
 
         if is_short:
             curr_wt_mask = (curr_window["wt1"] > UPPER_THRESHOLD) | (curr_window["wt2"] > UPPER_THRESHOLD)
@@ -564,6 +851,9 @@ def check_confluence_signals(
         curr_all = bool(curr_wt_mask.any()) and bool(curr_stoch_mask.any()) and bool(curr_rsi_mask.any())
         prev_all = bool(prev_wt_mask.any()) and bool(prev_stoch_mask.any()) and bool(prev_rsi_mask.any())
 
+        if REQUIRE_VP_FILTER:
+            curr_all = curr_all and curr_vp_ok
+            prev_all = prev_all and prev_vp_ok
         if REQUIRE_VWAP_CROSS:
             curr_all = curr_all and bool(curr_vwap_cross_mask.any())
             prev_all = prev_all and bool(prev_vwap_cross_mask.any())
@@ -575,6 +865,8 @@ def check_confluence_signals(
             triggered = curr_all and not prev_all
         else:
             triggered = wt_crossed
+            if REQUIRE_VP_FILTER:
+                triggered = triggered and curr_vp_ok
             if REQUIRE_VWAP_CROSS:
                 triggered = triggered and bool(curr_vwap_cross_mask.any())
             if REQUIRE_MFI_ALIGNED:
@@ -588,6 +880,9 @@ def check_confluence_signals(
         rsi_status = _indicator_window_status(curr_rsi_mask, curr_window["rsi"], timeframe_hours)
         vwap_status = _zero_line_status(closed["wt_vwap"], curr_vwap_cross_mask, is_short, timeframe_hours)
         mfi_status = _zero_line_status(closed["mfi"], curr_mfi_cross_mask, is_short, timeframe_hours)
+        setup_score, setup_grade = calculate_setup_score(
+            wt_status, rsi_status, stoch_status, vwap_status, mfi_status, curr_vp_status, is_short
+        )
 
         confluence_count = sum(int(s["hit"]) for s in (wt_status, stoch_status, rsi_status))
         signals.append(
@@ -601,6 +896,9 @@ def check_confluence_signals(
                 "rsi_status": rsi_status,
                 "vwap_status": vwap_status,
                 "mfi_status": mfi_status,
+                "vp_status": curr_vp_status,
+                "setup_score": setup_score,
+                "setup_grade": setup_grade,
                 "confluence_count": confluence_count,
             }
         )
@@ -707,6 +1005,10 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     coin_symbol = html.escape(coin["symbol"])
     header_asset = f"{coin_name} ({coin_symbol})" if coin_name.upper() != coin_symbol.upper() else coin_symbol
 
+    score = signal["setup_score"]
+    grade = signal["setup_grade"]
+    score_icon = "⭐️" if score >= 75 else ("✅" if score >= 60 else "⚠️")
+
     wt_text = f"wt1 {signal['wt1']:.2f} | wt2 {signal['wt2']:.2f}"
     stoch_text = f"{signal['stoch_status']['current']:.2f}"
     rsi_text = f"{signal['rsi_status']['current']:.2f}"
@@ -717,12 +1019,24 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     vwap_line = _format_zero_line_status("VWAP", signal["vwap_status"], is_short)
     mfi_line = _format_zero_line_status("Money Flow", signal["mfi_status"], is_short)
 
+    vp = signal.get("vp_status")
+    if vp is not None:
+        vp_block = (
+            f"\n──────────────────\n"
+            f"<b>Volume Profile ({html.escape(vp['label'])}):</b>\n"
+            f"📍 {html.escape(vp['position_text'])}\n"
+            f"VAL {_format_price(vp['val'])} | POC {_format_price(vp['poc'])} | VAH {_format_price(vp['vah'])}"
+        )
+    else:
+        vp_block = ""
+
     return (
         f"{emoji} <b>{header_asset} — {direction}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f'<b>Chart:</b> <a href="{tv_app_url}">📱 App ({html.escape(tv_symbol)})</a> | '
         f'<a href="{tv_web_url}">🖥️ Web</a>\n'
         f"<b>Price:</b> {price_str}\n"
+        f"<b>Setup Score:</b> {score_icon} {score}% ({grade})\n"
         f"──────────────────\n"
         f"<b>Current Readings:</b>\n"
         f"{wt_line}\n"
@@ -732,6 +1046,7 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
         f"<b>Market Cipher (vs 0 Neutral):</b>\n"
         f"{vwap_line}\n"
         f"{mfi_line}"
+        f"{vp_block}"
     )
 
 
@@ -745,6 +1060,7 @@ def run_scanner() -> None:
     logger.info(
         f"Scanning {len(BITFUNDED_PAIRS)} pairs on 4H "
         f"(full_confluence={REQUIRE_FULL_CONFLUENCE}, "
+        f"vp_mode={VP_RANGE_MODE}, vp_filter={REQUIRE_VP_FILTER} ±{VP_BUFFER_PCT}%, "
         f"vwap_filter={REQUIRE_VWAP_CROSS}, mfi_filter={REQUIRE_MFI_ALIGNED})..."
     )
 
@@ -768,7 +1084,7 @@ def run_scanner() -> None:
                 alerts_sent += 1
                 logger.info(
                     f"ALERT SENT: {symbol} ({source.upper()}) {signal['direction']} "
-                    f"({signal['confluence_count']}/3)"
+                    f"— Score {signal['setup_score']}% ({signal['setup_grade']})"
                 )
 
         time.sleep(BLOFIN_REQUEST_DELAY_SECONDS)
