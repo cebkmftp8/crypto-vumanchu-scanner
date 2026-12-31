@@ -2,8 +2,8 @@ import html
 import os
 import time
 import logging
-from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -24,6 +24,11 @@ WT_SMA_LEN = 4       # wt2 smoothing
 UPPER_THRESHOLD = 45.0
 LOWER_THRESHOLD = -45.0
 
+# VuManChu Cipher B Money Flow (RSI+MFI Area) Parameters
+MFI_PERIOD = 60
+MFI_MULTIPLIER = 150.0
+MFI_POS_Y = 2.5
+
 # RSI Parameters (Wilder's smoothing, matching TradingView defaults)
 RSI_LEN = 14
 RSI_UPPER = 70.0
@@ -36,15 +41,41 @@ STOCH_D_LEN = 3
 STOCH_UPPER = 80.0
 STOCH_LOWER = 20.0
 
-# Confluence Settings
-CONFLUENCE_WINDOW_HOURS = 12       # 12 closed candles on 1H, 3 closed candles on 4H
-REQUIRE_FULL_CONFLUENCE = True     # True = all 3 must hit within window; False = alert on VuManChu ±45 cross
+# Confluence Settings (4H only)
+CONFLUENCE_WINDOW_HOURS = 12       # 3 closed candles on 4H
+REQUIRE_FULL_CONFLUENCE = True     # True = all 3 core indicators must hit within window; False = alert on VuManChu ±45 cross
+REQUIRE_VWAP_CROSS = False         # True = also require VuManChu VWAP (wt1 - wt2) to cross 0 in signal direction within window
+REQUIRE_MFI_ALIGNED = False        # True = also require Money Flow on matching side of 0 (green for Buy, red for Short)
 
 # Scanning, Exchange & Rate Limit Settings
 BLOFIN_EXCHANGE_ID = "blofin"
+BITFUNDED_ONLY = True              # Restrict scan to coins tradeable on Bitfunded
 UNIVERSE_SIZE = 100
 REQUEST_DELAY_SECONDS = 2.5 if COINGECKO_API_KEY else 6.0
 BLOFIN_REQUEST_DELAY_SECONDS = 0.25
+
+# Known crypto pairs listed on Bitfunded (edit anytime as Bitfunded adds/removes coins)
+BITFUNDED_SYMBOLS: Set[str] = {
+    # Majors & GitBook Major Crypto Assets
+    "btc", "eth", "bnb", "xrp", "sol", "trx", "hype", "zec", "doge", "ada", "ltc", "bch",
+    # AI & Data-Driven
+    "ai", "jasmy", "grt", "mina", "fet", "icp",
+    # Meme & Community
+    "melania", "trump", "wif", "bonk", "pepe", "myro", "floki", "bome", "shib", "brett",
+    # DeFi
+    "snx", "ethfi", "rune", "bake", "ldo", "crv", "comp", "ondo", "dydx", "uni", "mkr",
+    # Metaverse & Gaming
+    "pixel", "gala", "ilv", "imx", "theta", "ape", "virtual", "wlfi",
+    # RWA & Oracles
+    "vet", "pyth", "jto", "rose", "op", "link", "coti",
+    # Layer 1 & Protocols
+    "fil", "dot", "om", "sui", "near", "beam", "beamx", "atom", "cfx", "chz", "zil", "avax",
+    # Cross-Chain & Interop
+    "zeta", "ton", "tia", "arb",
+    # Emerging L2, Infra & Specialized
+    "sei", "ankr", "ar", "lpt", "ens", "jup", "ordi", "apt", "pendle", "tao", "stx", "saga",
+    "ena", "pump", "linea",
+}
 
 # Fallback stablecoins, pegged assets, and wrapped tokens to exclude from alerts
 # (supplemented automatically at runtime by CoinGecko's live "stablecoins" category)
@@ -158,6 +189,7 @@ def fetch_top_100_coins() -> List[Dict]:
 
         filtered = []
         skipped_stables = 0
+        skipped_not_on_bitfunded = 0
         skipped_not_on_blofin = 0
 
         for c in coins:
@@ -166,6 +198,10 @@ def fetch_top_100_coins() -> List[Dict]:
 
             if coin_id in stablecoin_ids or symbol.lower() in EXCLUDED_SYMBOLS:
                 skipped_stables += 1
+                continue
+
+            if BITFUNDED_ONLY and symbol.lower() not in BITFUNDED_SYMBOLS:
+                skipped_not_on_bitfunded += 1
                 continue
 
             pair_info = blofin_by_id.get(coin_id) or blofin_by_symbol.get(symbol)
@@ -185,13 +221,16 @@ def fetch_top_100_coins() -> List[Dict]:
                 }
             )
 
+        scope = "Bitfunded + BloFin" if BITFUNDED_ONLY else "BloFin-listed"
         logger.info(
-            f"Fetched {len(filtered)} BloFin-listed coins from top {len(coins)} "
-            f"(skipped {skipped_stables} stablecoins/excluded, {skipped_not_on_blofin} not on BloFin)."
+            f"Fetched {len(filtered)} {scope} coins from top {len(coins)} "
+            f"(skipped {skipped_stables} stablecoins/excluded, "
+            f"{skipped_not_on_bitfunded} not on Bitfunded, "
+            f"{skipped_not_on_blofin} not on BloFin)."
         )
         return filtered
     except Exception as exc:
-        logger.error(f"Failed to fetch top 100 coins from CoinGecko: {exc}")
+        logger.error(f"Failed to fetch top {UNIVERSE_SIZE} coins from CoinGecko: {exc}")
         return []
 
 
@@ -284,7 +323,21 @@ def calculate_vumanchu_wt(
     ci = (ap - esa) / denom
     out["wt1"] = ci.ewm(span=n2, adjust=False).mean()
     out["wt2"] = out["wt1"].rolling(window=sma_len).mean()
+    # VuManChu Cipher B yellow VWAP oscillator line (oscillates around 0)
+    out["wt_vwap"] = out["wt1"] - out["wt2"]
     return out
+
+
+def calculate_vumanchu_mfi(
+    df: pd.DataFrame,
+    period: int = MFI_PERIOD,
+    multiplier: float = MFI_MULTIPLIER,
+    pos_y: float = MFI_POS_Y,
+) -> pd.Series:
+    """Calculate VuManChu Cipher B Money Flow (RSI+MFI Area) around the 0 neutral line."""
+    candle_range = (df["high"] - df["low"]).replace(0.0, np.nan)
+    body_ratio = ((df["close"] - df["open"]) / candle_range).fillna(0.0)
+    return (body_ratio * multiplier).rolling(window=period, min_periods=period).mean() - pos_y
 
 
 def wilder_rma(series: pd.Series, length: int) -> pd.Series:
@@ -346,8 +399,9 @@ def calculate_stoch_rsi(
 
 
 def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Calculate VuManChu WaveTrend, RSI(14), and Stochastic RSI on an OHLC DataFrame."""
+    """Calculate VuManChu WaveTrend + VWAP + Money Flow, RSI(14), and Stochastic RSI."""
     out = calculate_vumanchu_wt(df)
+    out["mfi"] = calculate_vumanchu_mfi(out)
     out["rsi"] = calculate_rsi(out["close"], length=RSI_LEN)
     out["stoch_k"], out["stoch_d"] = calculate_stoch_rsi(
         out["rsi"],
@@ -380,6 +434,62 @@ def _indicator_window_status(
     return {"hit": False, "in_zone": False, "current": current_val, "hit_value": None, "hours_ago": None}
 
 
+def _zero_line_cross_mask(series: pd.Series, is_short: bool) -> pd.Series:
+    """Return boolean mask for candles crossing the 0 neutral line in the signal direction."""
+    prev_series = series.shift(1)
+    if is_short:
+        return (prev_series >= 0.0) & (series < 0.0)
+    return (prev_series <= 0.0) & (series > 0.0)
+
+
+def _zero_line_status(
+    series: pd.Series,
+    cross_window_mask: pd.Series,
+    is_short: bool,
+    timeframe_hours: int,
+) -> Dict:
+    """Summarize a zero-oscillating indicator (VWAP or Money Flow) vs the 0 neutral line."""
+    curr_val = series.iloc[-1]
+    prev_val = series.iloc[-2] if len(series) >= 2 else np.nan
+    if pd.isna(curr_val):
+        return {
+            "current": None,
+            "above_zero": None,
+            "aligned": False,
+            "slope": "flat",
+            "crossed_now": False,
+            "crossed_in_window": False,
+            "cross_hours_ago": None,
+        }
+
+    curr_f = float(curr_val)
+    if pd.isna(prev_val):
+        slope = "flat"
+    elif curr_f > float(prev_val):
+        slope = "rising"
+    elif curr_f < float(prev_val):
+        slope = "falling"
+    else:
+        slope = "flat"
+
+    crossed_now = bool(cross_window_mask.iloc[-1])
+    crossed_in_window = bool(cross_window_mask.any())
+    cross_hours_ago = None
+    if crossed_in_window:
+        last_pos = int(np.flatnonzero(cross_window_mask.to_numpy(dtype=bool))[-1])
+        cross_hours_ago = ((len(cross_window_mask) - 1) - last_pos) * timeframe_hours
+
+    return {
+        "current": curr_f,
+        "above_zero": curr_f > 0.0,
+        "aligned": (curr_f < 0.0) if is_short else (curr_f > 0.0),
+        "slope": slope,
+        "crossed_now": crossed_now,
+        "crossed_in_window": crossed_in_window,
+        "cross_hours_ago": cross_hours_ago,
+    }
+
+
 def check_confluence_signals(
     df: pd.DataFrame,
     timeframe_hours: int,
@@ -388,20 +498,20 @@ def check_confluence_signals(
     """
     Detect BUY WATCH and SHORT WATCH signals on closed candles using a rolling lookback window.
     - When REQUIRE_FULL_CONFLUENCE is True: fires once on the first closed candle where all 3
-      indicators (VuManChu ±45, Stoch RSI 20/80, RSI 30/70) have hit within CONFLUENCE_WINDOW_HOURS.
-    - When REQUIRE_FULL_CONFLUENCE is False: fires on VuManChu ±45 crossovers and includes
-      Stoch RSI & RSI window status for reference.
+      core indicators (VuManChu ±45, Stoch RSI 20/80, RSI 30/70) have hit within CONFLUENCE_WINDOW_HOURS.
+    - Optional filters REQUIRE_VWAP_CROSS and REQUIRE_MFI_ALIGNED can tighten triggers further;
+      when False, VWAP and Money Flow are reported as neutral-zone context in Telegram alerts.
     """
     lookback_candles = max(1, CONFLUENCE_WINDOW_HOURS // timeframe_hours)
 
     # BloFin candles are already filtered to confirmed closed candles; drop last only for unconfirmed feeds
     closed = df.iloc[:-1] if drop_last_unconfirmed else df
-    if len(closed) < lookback_candles + 1:
+    if len(closed) < lookback_candles + 2:
         return []
 
     curr = closed.iloc[-1]
     prev = closed.iloc[-2]
-    required_cols = ("wt1", "wt2", "rsi", "stoch_k")
+    required_cols = ("wt1", "wt2", "wt_vwap", "rsi", "stoch_k")
     if any(pd.isna(curr[col]) for col in required_cols):
         return []
 
@@ -416,6 +526,12 @@ def check_confluence_signals(
     ]
 
     for direction, is_short in configs:
+        vwap_cross_full = _zero_line_cross_mask(closed["wt_vwap"], is_short)
+        mfi_cross_full = _zero_line_cross_mask(closed["mfi"], is_short)
+        curr_vwap_cross_mask = vwap_cross_full.iloc[-lookback_candles:]
+        prev_vwap_cross_mask = vwap_cross_full.iloc[-(lookback_candles + 1):-1]
+        curr_mfi_cross_mask = mfi_cross_full.iloc[-lookback_candles:]
+
         if is_short:
             curr_wt_mask = (curr_window["wt1"] > UPPER_THRESHOLD) | (curr_window["wt2"] > UPPER_THRESHOLD)
             prev_wt_mask = (prev_window["wt1"] > UPPER_THRESHOLD) | (prev_window["wt2"] > UPPER_THRESHOLD)
@@ -428,6 +544,8 @@ def check_confluence_signals(
                 (not pd.isna(prev["wt1"]) and prev["wt1"] <= UPPER_THRESHOLD and curr["wt1"] > UPPER_THRESHOLD)
                 or (not pd.isna(prev["wt2"]) and prev["wt2"] <= UPPER_THRESHOLD and curr["wt2"] > UPPER_THRESHOLD)
             )
+            curr_mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) < 0.0)
+            prev_mfi_aligned = (not pd.isna(prev["mfi"])) and (float(prev["mfi"]) < 0.0)
         else:
             curr_wt_mask = (curr_window["wt1"] < LOWER_THRESHOLD) | (curr_window["wt2"] < LOWER_THRESHOLD)
             prev_wt_mask = (prev_window["wt1"] < LOWER_THRESHOLD) | (prev_window["wt2"] < LOWER_THRESHOLD)
@@ -440,17 +558,36 @@ def check_confluence_signals(
                 (not pd.isna(prev["wt1"]) and prev["wt1"] >= LOWER_THRESHOLD and curr["wt1"] < LOWER_THRESHOLD)
                 or (not pd.isna(prev["wt2"]) and prev["wt2"] >= LOWER_THRESHOLD and curr["wt2"] < LOWER_THRESHOLD)
             )
+            curr_mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) > 0.0)
+            prev_mfi_aligned = (not pd.isna(prev["mfi"])) and (float(prev["mfi"]) > 0.0)
 
         curr_all = bool(curr_wt_mask.any()) and bool(curr_stoch_mask.any()) and bool(curr_rsi_mask.any())
         prev_all = bool(prev_wt_mask.any()) and bool(prev_stoch_mask.any()) and bool(prev_rsi_mask.any())
 
-        triggered = (curr_all and not prev_all) if REQUIRE_FULL_CONFLUENCE else wt_crossed
+        if REQUIRE_VWAP_CROSS:
+            curr_all = curr_all and bool(curr_vwap_cross_mask.any())
+            prev_all = prev_all and bool(prev_vwap_cross_mask.any())
+        if REQUIRE_MFI_ALIGNED:
+            curr_all = curr_all and curr_mfi_aligned
+            prev_all = prev_all and prev_mfi_aligned
+
+        if REQUIRE_FULL_CONFLUENCE:
+            triggered = curr_all and not prev_all
+        else:
+            triggered = wt_crossed
+            if REQUIRE_VWAP_CROSS:
+                triggered = triggered and bool(curr_vwap_cross_mask.any())
+            if REQUIRE_MFI_ALIGNED:
+                triggered = triggered and curr_mfi_aligned
+
         if not triggered:
             continue
 
         wt_status = _indicator_window_status(curr_wt_mask, wt_extreme_series, timeframe_hours)
         stoch_status = _indicator_window_status(curr_stoch_mask, curr_window["stoch_k"], timeframe_hours)
         rsi_status = _indicator_window_status(curr_rsi_mask, curr_window["rsi"], timeframe_hours)
+        vwap_status = _zero_line_status(closed["wt_vwap"], curr_vwap_cross_mask, is_short, timeframe_hours)
+        mfi_status = _zero_line_status(closed["mfi"], curr_mfi_cross_mask, is_short, timeframe_hours)
 
         confluence_count = sum(int(s["hit"]) for s in (wt_status, stoch_status, rsi_status))
         signals.append(
@@ -462,6 +599,8 @@ def check_confluence_signals(
                 "wt_status": wt_status,
                 "stoch_status": stoch_status,
                 "rsi_status": rsi_status,
+                "vwap_status": vwap_status,
+                "mfi_status": mfi_status,
                 "confluence_count": confluence_count,
             }
         )
@@ -499,6 +638,53 @@ def _format_reading_line(label: str, current_text: str, status: Dict, show_plus:
     return f"❌ <b>{label}:</b> {current_text}"
 
 
+def _format_zero_line_status(label: str, status: Dict, is_short: bool) -> str:
+    val = status["current"]
+    if val is None:
+        return f"⚪ <b>{label}:</b> N/A"
+
+    if val > 0.0:
+        dot = "🟢"
+        zone = "above 0"
+    elif val < 0.0:
+        dot = "🔴"
+        zone = "below 0"
+    else:
+        dot = "🟡"
+        zone = "at 0"
+
+    slope_map = {"rising": "rising ↑", "falling": "falling ↓", "flat": "flat →"}
+    slope_str = slope_map.get(status["slope"], "flat →")
+    cross_dir = "below" if is_short else "above"
+
+    if status["crossed_now"]:
+        detail = f"crossed {cross_dir} 0 {'↓' if is_short else '↑'}"
+    elif status["crossed_in_window"]:
+        detail = f"{zone}, crossed {cross_dir} 0 {status['cross_hours_ago']}h ago"
+    else:
+        detail = f"{zone}, {slope_str}"
+
+    return f"{dot} <b>{label}:</b> {val:+.2f} ({detail})"
+
+
+def _build_tradingview_urls(tv_symbol: str, timeframe: str) -> Tuple[str, str]:
+    """
+    Build both an iOS/mobile Universal Link (/symbols/.../?exchange=...) and a desktop 4H chart URL.
+    TradingView's iOS app intercepts /symbols/ URLs when Telegram opens links in Safari.
+    """
+    if ":" in tv_symbol:
+        exchange, ticker = tv_symbol.split(":", 1)
+    else:
+        exchange, ticker = "BLOFIN", tv_symbol
+
+    interval_map = {"1H": "60", "4H": "240", "1D": "D"}
+    interval = interval_map.get(timeframe, "240")
+
+    app_url = f"https://www.tradingview.com/symbols/{quote(ticker, safe='.')}/?exchange={quote(exchange, safe='')}"
+    web_url = f"https://www.tradingview.com/chart/?symbol={quote(tv_symbol, safe='')}&interval={interval}"
+    return app_url, web_url
+
+
 def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     direction = signal["direction"]
     is_short = "SHORT" in direction
@@ -506,11 +692,8 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     price = signal["price"]
     price_str = f"${price:,.4f}" if price < 10 else f"${price:,.2f}"
 
-    count = signal["confluence_count"]
-    badge = f"🔥 {count}/3 CONFLUENCE" if count == 3 else f"{count}/3 CONFLUENCE"
-
     tv_symbol = coin.get("tv_symbol", f"BLOFIN:{coin['symbol']}USDT.P")
-    tv_url = f"https://www.tradingview.com/chart/?symbol={tv_symbol}"
+    tv_app_url, tv_web_url = _build_tradingview_urls(tv_symbol, timeframe)
     coin_name = html.escape(coin["name"])
     coin_symbol = html.escape(coin["symbol"])
 
@@ -521,41 +704,41 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     wt_line = _format_reading_line("VuManChu", wt_text, signal["wt_status"], show_plus=is_short)
     stoch_line = _format_reading_line("Stoch RSI (K)", stoch_text, signal["stoch_status"])
     rsi_line = _format_reading_line(f"RSI ({RSI_LEN})", rsi_text, signal["rsi_status"])
+    vwap_line = _format_zero_line_status("VWAP", signal["vwap_status"], is_short)
+    mfi_line = _format_zero_line_status("Money Flow", signal["mfi_status"], is_short)
 
     return (
-        f"{emoji} <b>{direction} ({timeframe}) — {badge}</b>\n"
+        f"{emoji} <b>{direction} ({timeframe})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"<b>Coin:</b> {coin_name} ({coin_symbol})\n"
-        f'<b>Chart:</b> <a href="{tv_url}">{html.escape(tv_symbol)}</a>\n'
+        f'<b>Chart:</b> <a href="{tv_app_url}">📱 App ({html.escape(tv_symbol)})</a> | '
+        f'<a href="{tv_web_url}">🖥️ {timeframe} Web</a>\n'
         f"<b>Price:</b> {price_str}\n"
         f"──────────────────\n"
         f"<b>Current Readings:</b>\n"
         f"{wt_line}\n"
         f"{stoch_line}\n"
-        f"{rsi_line}"
+        f"{rsi_line}\n"
+        f"──────────────────\n"
+        f"<b>Market Cipher (vs 0 Neutral):</b>\n"
+        f"{vwap_line}\n"
+        f"{mfi_line}"
     )
 
 
-def should_scan_4h(now_utc: Optional[datetime] = None) -> bool:
-    """On scheduled hourly runs, only scan 4H on 4H candle-close hours (00, 04, 08, 12, 16, 20 UTC)."""
-    if os.getenv("GITHUB_EVENT_NAME", "") != "schedule":
-        return True
-    current = now_utc or datetime.now(timezone.utc)
-    return current.hour % 4 == 0
-
-
 def run_scanner() -> None:
-    logger.info("Starting VuManChu + Stoch RSI + RSI Confluence Scanner (BloFin Top 100)...")
+    universe_label = "Bitfunded Top 100" if BITFUNDED_ONLY else "BloFin Top 100"
+    logger.info(f"Starting 4H VuManChu + Stoch RSI + RSI Confluence Scanner ({universe_label})...")
 
     coins = fetch_top_100_coins()
     if not coins:
         logger.error("Coin list is empty. Exiting scan.")
         return
 
-    scan_4h = should_scan_4h()
     logger.info(
-        f"Scanning {len(coins)} BloFin coins "
-        f"(timeframes: {'4H + 1H' if scan_4h else '1H only — waiting for next 4H close'})..."
+        f"Scanning {len(coins)} coins on 4H "
+        f"(full_confluence={REQUIRE_FULL_CONFLUENCE}, "
+        f"vwap_filter={REQUIRE_VWAP_CROSS}, mfi_filter={REQUIRE_MFI_ALIGNED})..."
     )
     alerts_sent = 0
 
@@ -565,44 +748,29 @@ def run_scanner() -> None:
         inst_id = coin["inst_id"]
 
         # --- 4H Timeframe ---
-        if scan_4h:
-            df_4h_raw = fetch_blofin_ohlc(inst_id, bar="4H", limit=200)
-            drop_unconfirmed_4h = False
-            delay_4h = BLOFIN_REQUEST_DELAY_SECONDS
+        df_4h_raw = fetch_blofin_ohlc(inst_id, bar="4H", limit=200)
+        drop_unconfirmed_4h = False
+        delay_4h = BLOFIN_REQUEST_DELAY_SECONDS
 
-            # Graceful fallback to CoinGecko 4H if BloFin candles temporarily fail
-            if df_4h_raw is None:
-                df_4h_raw = fetch_ohlc_dataframe(coin_id, days=30)
-                drop_unconfirmed_4h = True
-                delay_4h = REQUEST_DELAY_SECONDS
+        # Graceful fallback to CoinGecko 4H if BloFin candles temporarily fail
+        if df_4h_raw is None:
+            df_4h_raw = fetch_ohlc_dataframe(coin_id, days=30)
+            drop_unconfirmed_4h = True
+            delay_4h = REQUEST_DELAY_SECONDS
 
-            if df_4h_raw is not None:
-                df_4h = calculate_indicators(df_4h_raw)
-                for signal in check_confluence_signals(
-                    df_4h, timeframe_hours=4, drop_last_unconfirmed=drop_unconfirmed_4h
-                ):
-                    msg = format_alert(coin, "4H", signal)
-                    if send_telegram_message(msg):
-                        alerts_sent += 1
-                        logger.info(
-                            f"ALERT SENT: {symbol} 4H {signal['direction']} "
-                            f"({signal['confluence_count']}/3)"
-                        )
-            time.sleep(delay_4h)
-
-        # --- 1H Timeframe ---
-        df_1h_raw = fetch_blofin_ohlc(inst_id, bar="1H", limit=200)
-        if df_1h_raw is not None:
-            df_1h = calculate_indicators(df_1h_raw)
-            for signal in check_confluence_signals(df_1h, timeframe_hours=1, drop_last_unconfirmed=False):
-                msg = format_alert(coin, "1H", signal)
+        if df_4h_raw is not None:
+            df_4h = calculate_indicators(df_4h_raw)
+            for signal in check_confluence_signals(
+                df_4h, timeframe_hours=4, drop_last_unconfirmed=drop_unconfirmed_4h
+            ):
+                msg = format_alert(coin, "4H", signal)
                 if send_telegram_message(msg):
                     alerts_sent += 1
                     logger.info(
-                        f"ALERT SENT: {symbol} 1H {signal['direction']} "
+                        f"ALERT SENT: {symbol} 4H {signal['direction']} "
                         f"({signal['confluence_count']}/3)"
                     )
-        time.sleep(BLOFIN_REQUEST_DELAY_SECONDS)
+        time.sleep(delay_4h)
 
         if idx % 20 == 0:
             logger.info(f"Progress: {idx}/{len(coins)} coins scanned...")
