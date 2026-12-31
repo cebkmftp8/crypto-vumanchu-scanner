@@ -1,16 +1,16 @@
 # VuManChu Crypto Scanner — Project Notes
 
 ## Goal
-An automated Python cryptocurrency scanner scheduled via GitHub Actions that filters the top 100 CoinGecko coins down to active **Bitfunded-listed** pairs (backed by **BloFin USDT perpetual** OHLC data, excluding stablecoins and wrapped/pegged tokens), calculates 3-indicator momentum confluence (**VuManChu WaveTrend**, **Stochastic RSI**, and **RSI(14)**) plus **VuManChu VWAP & Money Flow** neutral-zone context on the **4-hour** timeframe, and sends compact Telegram alerts with iOS-app and web TradingView links.
+An automated Python scanner scheduled via GitHub Actions that scans the exact **94 Bitfunded trading pairs** (72 crypto + 22 TradFi/commodities/stocks/pre-IPO) directly via public exchange perpetual feeds (no CoinGecko or market-data API keys needed), calculates 3-indicator momentum confluence (**VuManChu WaveTrend**, **Stochastic RSI**, and **RSI(14)**) plus **VuManChu VWAP & Money Flow** neutral-zone context on the **4-hour** timeframe, and sends compact Telegram alerts with iOS-app and web TradingView links.
 
 ## Current Stack & Files
 - **Main Script:** `crypto_vumanchu_scanner.py`
 - **Scheduler:** GitHub Actions workflow (`.github/workflows/scanner.yml`, runs every 4 hours at `:02` on `00, 04, 08, 12, 16, 20 UTC` — 2 minutes after each 4H candle close — plus manual `workflow_dispatch`)
-- **Market Data:**
-  - **CoinGecko API:** Top 100 market-cap ranking, live `stablecoins` category exclusion (catches `RLUSD` and future stablecoins automatically), active BloFin perpetual ticker discovery, and 4H OHLC fallback
-  - **Bitfunded Filter (`BITFUNDED_ONLY = True`):** Whitelist (`BITFUNDED_SYMBOLS`) of ~85 crypto pairs tradeable on Bitfunded
-  - **BloFin Public Market API:** 200 confirmed closed 4H OHLC candles (matches TradingView `BLOFIN` charts directly)
-- **Notifications:** Telegram Bot API (HTML format, compact alert with iOS Universal Link `/symbols/.../?exchange=BLOFIN` + 4H web chart link, core indicator readings, and Market Cipher VWAP / Money Flow neutral-zone status)
+- **Market Data (Zero API Keys Required):**
+  - **Bitfunded Watchlist (`BITFUNDED_PAIRS`):** Exact 94 pairs tradeable on Bitfunded (72 crypto + 22 TradFi/commodities/stocks/pre-IPO)
+  - **BloFin Public Market API (Primary):** Preloads live USDT perpetual instruments and fetches 200 confirmed closed 4H OHLC candles (matches TradingView `BLOFIN:<PAIR>.P` charts directly, handles `1000`-prefixed contracts automatically)
+  - **OKX Public Market API (Automatic Fallback):** Covers any pair missing on BloFin via `OKX:<PAIR>.P` perpetual swap candles
+- **Notifications:** Telegram Bot API (HTML format, compact alert with coin-first header, iOS Universal Link `/symbols/.../?exchange=...` + web chart link, core indicator readings, and Market Cipher VWAP / Money Flow neutral-zone status)
 - **OS / Dev Environment:** Windows (multi-monitor setup) + iOS (Telegram + TradingView mobile app)
 
 ## Trading Rules & Logic
