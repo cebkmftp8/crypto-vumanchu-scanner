@@ -1299,11 +1299,91 @@ def _format_vp_range(vp: Dict) -> str:
     return f"{anchor_ts.strftime('%b %d %H:%M')} → {end_ts.strftime('%b %d %H:%M UTC')}"
 
 
+def _find_wt_divergence_segments(
+    plot_df: pd.DataFrame,
+    ob_min: float = UPPER_THRESHOLD,
+    os_max: float = LOWER_THRESHOLD,
+    r_lo: int = 5,
+    r_hi: int = 60,
+) -> Tuple[List[Tuple[int, int, float, float]], List[Tuple[int, int, float, float]]]:
+    """Find confirmed 5-bar fractal WaveTrend regular bullish & bearish divergence segments for charting."""
+    osc = plot_df["wt2"].to_numpy(dtype=float)
+    lows = plot_df["low"].to_numpy(dtype=float)
+    highs = plot_df["high"].to_numpy(dtype=float)
+    n = len(plot_df)
+
+    bots: List[int] = []
+    tops: List[int] = []
+    for i in range(2, n - 2):
+        w = osc[i - 2 : i + 3]
+        if np.isnan(w).any():
+            continue
+        if w[0] > w[2] and w[1] > w[2] and w[2] < w[3] and w[2] < w[4] and w[2] <= os_max:
+            bots.append(i)
+        if w[0] < w[2] and w[1] < w[2] and w[2] > w[3] and w[2] > w[4] and w[2] >= ob_min:
+            tops.append(i)
+
+    bull_segs: List[Tuple[int, int, float, float]] = []
+    for k in range(1, len(bots)):
+        p1, p2 = bots[k - 1], bots[k]
+        if r_lo <= (p2 - p1) <= r_hi and lows[p2] < lows[p1] and osc[p2] > osc[p1]:
+            bull_segs.append((p1, p2, float(osc[p1]), float(osc[p2])))
+
+    bear_segs: List[Tuple[int, int, float, float]] = []
+    for k in range(1, len(tops)):
+        p1, p2 = tops[k - 1], tops[k]
+        if r_lo <= (p2 - p1) <= r_hi and highs[p2] > highs[p1] and osc[p2] < osc[p1]:
+            bear_segs.append((p1, p2, float(osc[p1]), float(osc[p2])))
+
+    return bull_segs, bear_segs
+
+
+def _find_rsi_divergence_segments(
+    plot_df: pd.DataFrame,
+    lb_l: int = 5,
+    lb_r: int = 5,
+    r_lo: int = 5,
+    r_hi: int = 60,
+) -> Tuple[List[Tuple[int, int, float, float]], List[Tuple[int, int, float, float]]]:
+    """Find confirmed RSI regular bullish & bearish divergence segments (matches TradingView lbL=5, lbR=5, 5-60)."""
+    osc = plot_df["rsi"].to_numpy(dtype=float)
+    lows = plot_df["low"].to_numpy(dtype=float)
+    highs = plot_df["high"].to_numpy(dtype=float)
+    n = len(plot_df)
+
+    pl_indices: List[int] = []
+    ph_indices: List[int] = []
+    for i in range(lb_l, n - lb_r):
+        win = osc[i - lb_l : i + lb_r + 1]
+        if np.isnan(win).any():
+            continue
+        if osc[i] == np.min(win) and int(np.sum(win == osc[i])) == 1:
+            pl_indices.append(i)
+        if osc[i] == np.max(win) and int(np.sum(win == osc[i])) == 1:
+            ph_indices.append(i)
+
+    bull_segs: List[Tuple[int, int, float, float]] = []
+    for k in range(1, len(pl_indices)):
+        p1, p2 = pl_indices[k - 1], pl_indices[k]
+        if r_lo <= (p2 - p1) <= r_hi and lows[p2] < lows[p1] and osc[p2] > osc[p1]:
+            bull_segs.append((p1, p2, float(osc[p1]), float(osc[p2])))
+
+    bear_segs: List[Tuple[int, int, float, float]] = []
+    for k in range(1, len(ph_indices)):
+        p1, p2 = ph_indices[k - 1], ph_indices[k]
+        if r_lo <= (p2 - p1) <= r_hi and highs[p2] > highs[p1] and osc[p2] < osc[p1]:
+            bear_segs.append((p1, p2, float(osc[p1]), float(osc[p2])))
+
+    return bull_segs, bear_segs
+
+
 def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[bytes]:
     """
-    Render a dark-mode 4H chart PNG (Option 2) with:
-      - Top panel: Candlesticks + shaded Fixed Range Volume Profile + VAH / POC / VAL lines & anchor
-      - Bottom panel: Synced VuManChu Cipher B (Money Flow area, WT1/WT2 waves, VWAP, ±45 barriers)
+    Render a dark-mode 4-panel 4H chart PNG:
+      - Panel 1: Candlesticks + shaded Fixed Range Volume Profile + VAH / POC / VAL & anchor
+      - Panel 2: Synced VuManChu Cipher B (Money Flow, WT1/WT2, VWAP, ±45, Buy/Sell dots & WT Divergences)
+      - Panel 3: Stochastic RSI (14, 14, 3, 3 — bands 80 / 50 / 20)
+      - Panel 4: RSI Divergence (14 — bands 70 / 50 / 30, pivot 5/5 Bull/Bear divergences)
     Returns PNG bytes in memory, or None if matplotlib is unavailable or rendering fails.
     """
     try:
@@ -1332,13 +1412,13 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
 
         vp = signal.get("vp_status")
         is_short = "SHORT" in signal["direction"]
-        tv_symbol = coin.get("tv_symbol", f"{coin['symbol']}USDT.P")
+        tv_symbol = coin.get("tv_symbol", f"BINANCE:{coin['symbol']}USDT.P")
         display_ticker = tv_symbol.split(":", 1)[1] if ":" in tv_symbol else tv_symbol
 
-        # Show ~25 candles of lead-in context before the Volume Profile anchor
+        # Show ~22 candles of lead-in context before the Volume Profile anchor
         if vp is not None and vp.get("anchor_ts") is not None:
             anchor_full = int(df.index.get_indexer([vp["anchor_ts"]], method="nearest")[0])
-            start_idx = max(0, anchor_full - 25)
+            start_idx = max(0, anchor_full - 22)
         else:
             start_idx = max(0, len(df) - 100)
         plot_df = df.iloc[start_idx:]
@@ -1352,16 +1432,27 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
         lows = plot_df["low"].to_numpy(dtype=float)
         closes = plot_df["close"].to_numpy(dtype=float)
 
-        fig, (ax1, ax2) = plt.subplots(
-            2,
+        fig, (ax1, ax2, ax3, ax4) = plt.subplots(
+            4,
             1,
-            figsize=(10.5, 7.6),
+            figsize=(10.6, 11.4),
             dpi=150,
-            gridspec_kw={"height_ratios": [2.2, 1.0], "hspace": 0.08},
+            gridspec_kw={"height_ratios": [2.4, 1.05, 0.85, 0.95], "hspace": 0.10},
         )
         fig.patch.set_facecolor(bg)
-        ax1.set_facecolor(bg)
-        ax2.set_facecolor(bg)
+        right_pad = max(14.0, n * 0.22)
+        tick_idx = np.linspace(0, n - 1, min(6, n), dtype=int)
+
+        for ax in (ax1, ax2, ax3, ax4):
+            ax.set_facecolor(bg)
+            ax.grid(True, color=grid, linestyle="-", linewidth=0.55, alpha=0.8)
+            for spine in ax.spines.values():
+                spine.set_color(grid)
+            ax.yaxis.tick_right()
+            ax.tick_params(axis="y", colors=muted, labelsize=8.0)
+            ax.tick_params(axis="x", colors=muted, labelsize=8.0)
+            ax.set_xlim(-2, n + right_pad)
+            ax.set_xticks(tick_idx)
 
         plot_low = float(np.nanmin(lows))
         plot_high = float(np.nanmax(highs))
@@ -1372,14 +1463,12 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
 
         y_lo = max(plot_low * 0.5, plot_low - price_span * (0.18 if not is_short else 0.10))
         y_hi = plot_high + price_span * (0.18 if is_short else 0.10)
-        right_pad = max(14.0, n * 0.22)
 
-        # --- Top Panel: Fixed Range Volume Profile overlay ---
+        # --- Panel 1: Candlesticks + Fixed Range Volume Profile ---
         anchor_x: Optional[int] = None
         if vp is not None and vp.get("anchor_ts") is not None:
             anchor_x = int(plot_df.index.get_indexer([vp["anchor_ts"]], method="nearest")[0])
 
-            # Shaded active range box + subtle Value Area band
             ax1.add_patch(
                 patches.Rectangle(
                     (anchor_x - 0.5, vp["range_low"]),
@@ -1403,14 +1492,13 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 )
             )
 
-            # Vertical anchor line + timestamp badge
             ax1.axvline(anchor_x, color=anchor_color, linestyle="--", linewidth=1.1, alpha=0.85, zorder=2)
             ax1.text(
                 anchor_x + max(0.8, n * 0.01),
                 y_hi - (y_hi - y_lo) * 0.04,
                 f"Anchor: {vp['anchor_ts'].strftime('%b %d %H:%M UTC')}",
                 color="#cbd5e1",
-                fontsize=8.3,
+                fontsize=8.2,
                 fontweight="bold",
                 va="top",
                 ha="left",
@@ -1419,13 +1507,12 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 parse_math=False,
             )
 
-            # Horizontal Volume Profile bars anchored at anchor_x
             bin_vols = vp.get("bin_vols")
             bin_edges = vp.get("bin_edges")
             if bin_vols is not None and bin_edges is not None and len(bin_vols) > 0:
                 max_vol = float(np.max(bin_vols))
                 if max_vol > 0.0:
-                    max_bar_width = max(8.0, (n - anchor_x) * 0.28)
+                    max_bar_width = max(8.0, (n - anchor_x) * 0.27)
                     bin_step = float(bin_edges[1] - bin_edges[0])
                     bin_h = bin_step * 0.86
                     for b in range(len(bin_vols)):
@@ -1443,7 +1530,6 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                             )
                         )
 
-            # VAH / POC / VAL horizontal lines + de-overlapped price pills
             line_end = n + right_pad * 0.14
             ax1.hlines(vp["vah"], anchor_x, line_end, colors=vah_color, linestyles="--", linewidth=1.3, zorder=6)
             ax1.hlines(vp["poc"], anchor_x, line_end, colors=poc_color, linestyles="-", linewidth=1.5, zorder=6)
@@ -1457,7 +1543,7 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 ],
                 key=lambda item: item[0],
             )
-            min_sep = (y_hi - y_lo) * 0.068
+            min_sep = (y_hi - y_lo) * 0.07
             pill_ys = [p[0] for p in pills]
             for i in range(1, len(pill_ys)):
                 if pill_ys[i] - pill_ys[i - 1] < min_sep:
@@ -1482,7 +1568,6 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                     parse_math=False,
                 )
 
-        # --- Top Panel: Candlesticks ---
         min_body = price_span * 0.0025
         for i in range(n):
             c = up_color if closes[i] >= opens[i] else down_color
@@ -1493,7 +1578,6 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 patches.Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=c, edgecolor=c, linewidth=0.5, zorder=5)
             )
 
-        # Signal marker + current price callout on the latest closed candle
         curr_price = float(closes[-1])
         marker_offset = (y_hi - y_lo) * 0.032
         text_offset = (y_hi - y_lo) * 0.062
@@ -1526,44 +1610,51 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 parse_math=False,
             )
 
-        ax1.set_xlim(-2, n + right_pad)
         ax1.set_ylim(y_lo, y_hi)
-        ax1.yaxis.tick_right()
         ax1.yaxis.set_major_formatter(FuncFormatter(lambda y, _: _format_price(y)))
-        ax1.tick_params(axis="y", colors=muted, labelsize=8.2)
-        ax1.tick_params(axis="x", colors=muted, labelsize=8.2)
-        ax1.grid(True, color=grid, linestyle="-", linewidth=0.6, alpha=0.8)
-        for spine in ax1.spines.values():
-            spine.set_color(grid)
-
-        tick_idx = np.linspace(0, n - 1, min(6, n), dtype=int)
-        ax1.set_xticks(tick_idx)
         ax1.set_xticklabels([])
 
-        # --- Bottom Panel: VuManChu Cipher B (Money Flow, WT1/WT2, VWAP) ---
+        # --- Panel 2: VuManChu Cipher B (+45 / 0 / -45 + Buy/Sell Dots + WT Divergences) ---
         wt1 = plot_df["wt1"].to_numpy(dtype=float)
         wt2 = plot_df["wt2"].to_numpy(dtype=float)
         vwap = plot_df["wt_vwap"].to_numpy(dtype=float)
         mfi = plot_df["mfi"].to_numpy(dtype=float)
 
         mfi_scaled = np.where(np.isnan(mfi), 0.0, mfi * 2.2)
-        ax2.fill_between(xs, 0, np.where(mfi_scaled >= 0, mfi_scaled, 0), color="#10b981", alpha=0.22, label="Money Flow (+)")
-        ax2.fill_between(xs, 0, np.where(mfi_scaled < 0, mfi_scaled, 0), color="#ef4444", alpha=0.22, label="Money Flow (-)")
+        ax2.fill_between(xs, 0, np.where(mfi_scaled >= 0, mfi_scaled, 0), color="#10b981", alpha=0.22, label="MFI (+)")
+        ax2.fill_between(xs, 0, np.where(mfi_scaled < 0, mfi_scaled, 0), color="#ef4444", alpha=0.22, label="MFI (-)")
         ax2.fill_between(xs, 0, np.nan_to_num(wt1, nan=0.0), color="#38bdf8", alpha=0.18)
-        ax2.plot(xs, wt1, color="#7dd3fc", linewidth=1.25, label="WT1")
-        ax2.plot(xs, wt2, color="#2563eb", linewidth=1.25, label="WT2")
-        ax2.plot(xs, vwap, color="#facc15", linewidth=1.2, alpha=0.95, label="VWAP")
+        ax2.plot(xs, wt1, color="#7dd3fc", linewidth=1.2, label="WT1")
+        ax2.plot(xs, wt2, color="#2563eb", linewidth=1.2, label="WT2")
+        ax2.plot(xs, vwap, color="#facc15", linewidth=1.15, alpha=0.95, label="VWAP")
 
-        ax2.axhline(UPPER_THRESHOLD, color=down_color, linestyle="--", linewidth=0.9, alpha=0.75)
-        ax2.axhline(0.0, color=muted, linestyle="-", linewidth=0.8, alpha=0.7)
-        ax2.axhline(LOWER_THRESHOLD, color=up_color, linestyle="--", linewidth=0.9, alpha=0.75)
+        ax2.axhline(UPPER_THRESHOLD, color=down_color, linestyle="--", linewidth=0.85, alpha=0.75)
+        ax2.axhline(0.0, color=muted, linestyle="-", linewidth=0.75, alpha=0.7)
+        ax2.axhline(LOWER_THRESHOLD, color=up_color, linestyle="--", linewidth=0.85, alpha=0.75)
 
-        if anchor_x is not None:
-            ax2.axvline(anchor_x, color=anchor_color, linestyle="--", linewidth=1.0, alpha=0.6)
+        wt_bulls, wt_bears = _find_wt_divergence_segments(plot_df)
+        for p1, p2, v1, v2 in wt_bulls:
+            ax2.plot([p1, p2], [v1, v2], color="#22c55e", linewidth=2.0, zorder=7)
+            ax2.text(
+                p2, v2 - 9, "Bull", color="#ffffff", fontsize=6.8, fontweight="bold", ha="center", va="top",
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="#16a34a", edgecolor="none"), zorder=8, parse_math=False,
+            )
+        for p1, p2, v1, v2 in wt_bears:
+            ax2.plot([p1, p2], [v1, v2], color="#ef4444", linewidth=2.0, zorder=7)
+            y_off = -11 if (p2 < n * 0.45 and v2 > UPPER_THRESHOLD) else 9
+            va_dir = "top" if y_off < 0 else "bottom"
+            ax2.text(
+                p2, v2 + y_off, "Bear", color="#ffffff", fontsize=6.8, fontweight="bold", ha="center", va=va_dir,
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="#dc2626", edgecolor="none"), zorder=8, parse_math=False,
+            )
 
-        if not np.isnan(wt2[-1]):
-            dot_color = "#ef4444" if is_short else "#22c55e"
-            ax2.scatter([n - 1], [wt2[-1]], s=55, color=dot_color, edgecolor="#ffffff", linewidth=0.8, zorder=7)
+        for i in range(1, n):
+            if np.isnan(wt1[i - 1]) or np.isnan(wt2[i - 1]) or np.isnan(wt1[i]) or np.isnan(wt2[i]):
+                continue
+            if wt1[i - 1] <= wt2[i - 1] and wt1[i] > wt2[i] and wt2[i] <= LOWER_THRESHOLD:
+                ax2.scatter([i], [wt2[i]], s=42, color="#22c55e", edgecolor="#ffffff", linewidth=0.7, zorder=9)
+            elif wt1[i - 1] >= wt2[i - 1] and wt1[i] < wt2[i] and wt2[i] >= UPPER_THRESHOLD:
+                ax2.scatter([i], [wt2[i]], s=42, color="#ef4444", edgecolor="#ffffff", linewidth=0.7, zorder=9)
 
         wt_abs_max = float(
             np.nanmax(
@@ -1578,39 +1669,88 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
                 )
             )
         )
-        wt_ylim = max(85.0, min(130.0, wt_abs_max + 12.0))
-        ax2.set_xlim(-2, n + right_pad)
-        ax2.set_ylim(-wt_ylim, wt_ylim)
-        ax2.yaxis.tick_right()
+        wt_ylim_lo = max(92.0, min(130.0, wt_abs_max + 18.0))
+        wt_ylim_hi = max(106.0, min(138.0, wt_abs_max + 24.0))
+        ax2.set_ylim(-wt_ylim_lo, wt_ylim_hi)
         ax2.set_yticks([LOWER_THRESHOLD, 0.0, UPPER_THRESHOLD])
-        ax2.tick_params(axis="y", colors=muted, labelsize=8.2)
-        ax2.tick_params(axis="x", colors=muted, labelsize=8.2)
-        ax2.grid(True, color=grid, linestyle="-", linewidth=0.6, alpha=0.8)
-        for spine in ax2.spines.values():
-            spine.set_color(grid)
-
-        ax2.set_xticks(tick_idx)
-        ax2.set_xticklabels([plot_df.index[i].strftime("%b %d") for i in tick_idx])
+        ax2.set_xticklabels([])
         ax2.legend(
-            loc="upper left",
-            ncol=5,
-            frameon=True,
-            facecolor="#1b202d",
-            edgecolor=grid,
-            labelcolor=text_color,
-            fontsize=7.5,
+            loc="upper left", ncol=5, frameon=True, facecolor="#1b202d",
+            edgecolor=grid, labelcolor=text_color, fontsize=7.2,
         )
         ax2.text(
             n + right_pad * 0.06, UPPER_THRESHOLD, f" +{int(UPPER_THRESHOLD)}",
-            color=down_color, fontsize=8.0, va="center", ha="left", fontweight="bold", parse_math=False,
+            color=down_color, fontsize=7.8, va="center", ha="left", fontweight="bold", parse_math=False,
         )
         ax2.text(
             n + right_pad * 0.06, LOWER_THRESHOLD, f" {int(LOWER_THRESHOLD)}",
-            color=up_color, fontsize=8.0, va="center", ha="left", fontweight="bold", parse_math=False,
+            color=up_color, fontsize=7.8, va="center", ha="left", fontweight="bold", parse_math=False,
         )
 
+        # --- Panel 3: Stochastic RSI (14, 14, K=3, D=3 — Bands 80 / 50 / 20) ---
+        sk = plot_df["stoch_k"].to_numpy(dtype=float)
+        sd = plot_df["stoch_d"].to_numpy(dtype=float)
+        ax3.axhspan(STOCH_LOWER, STOCH_UPPER, color="#2196f3", alpha=0.09, zorder=1)
+        ax3.axhline(STOCH_UPPER, color=muted, linestyle="--", linewidth=0.85, alpha=0.8)
+        ax3.axhline(50.0, color=muted, linestyle=":", linewidth=0.75, alpha=0.55)
+        ax3.axhline(STOCH_LOWER, color=muted, linestyle="--", linewidth=0.85, alpha=0.8)
+        sk_lbl = f"Stoch K ({sk[-1]:.1f})" if not np.isnan(sk[-1]) else "Stoch K"
+        sd_lbl = f"Stoch D ({sd[-1]:.1f})" if not np.isnan(sd[-1]) else "Stoch D"
+        ax3.plot(xs, sk, color="#2962ff", linewidth=1.35, label=sk_lbl)
+        ax3.plot(xs, sd, color="#ff6d00", linewidth=1.25, label=sd_lbl)
+        ax3.set_ylim(-6, 106)
+        ax3.set_yticks([STOCH_LOWER, 50.0, STOCH_UPPER])
+        ax3.set_xticklabels([])
+        ax3.legend(
+            loc="upper left", ncol=2, frameon=True, facecolor="#1b202d",
+            edgecolor=grid, labelcolor=text_color, fontsize=7.2,
+        )
+        ax3.text(n + right_pad * 0.06, STOCH_UPPER, f" {int(STOCH_UPPER)}", color=muted, fontsize=7.6, va="center", ha="left", fontweight="bold", parse_math=False)
+        ax3.text(n + right_pad * 0.06, STOCH_LOWER, f" {int(STOCH_LOWER)}", color=muted, fontsize=7.6, va="center", ha="left", fontweight="bold", parse_math=False)
+
+        # --- Panel 4: RSI Divergence (14 — Bands 70 / 50 / 30, Pivot 5/5) ---
+        rsi_arr = plot_df["rsi"].to_numpy(dtype=float)
+        ax4.axhspan(RSI_LOWER, RSI_UPPER, color="#2196f3", alpha=0.09, zorder=1)
+        ax4.axhline(RSI_UPPER, color=muted, linestyle=":", linewidth=0.9, alpha=0.85)
+        ax4.axhline(50.0, color=muted, linestyle=":", linewidth=0.8, alpha=0.6)
+        ax4.axhline(RSI_LOWER, color=muted, linestyle=":", linewidth=0.9, alpha=0.85)
+        rsi_lbl = f"RSI ({RSI_LEN}): {rsi_arr[-1]:.1f}" if not np.isnan(rsi_arr[-1]) else f"RSI ({RSI_LEN})"
+        ax4.plot(xs, rsi_arr, color="#2962ff", linewidth=1.55, label=rsi_lbl)
+
+        rsi_bulls, rsi_bears = _find_rsi_divergence_segments(plot_df, lb_l=5, lb_r=5, r_lo=5, r_hi=60)
+        for p1, p2, v1, v2 in rsi_bulls:
+            ax4.plot([p1, p2], [v1, v2], color="#22c55e", linewidth=2.2, zorder=7)
+            ax4.text(
+                p2, max(12.0, v2 - 6.0), " Bull ", color="#ffffff", fontsize=7.0, fontweight="bold",
+                ha="center", va="top", bbox=dict(boxstyle="round,pad=0.20", facecolor="#16a34a", edgecolor="none"),
+                zorder=8, parse_math=False,
+            )
+        for p1, p2, v1, v2 in rsi_bears:
+            ax4.plot([p1, p2], [v1, v2], color="#ef4444", linewidth=2.2, zorder=7)
+            y_off = -7.0 if (p2 < n * 0.35 and v2 > 70.0) else 6.0
+            va_dir = "top" if y_off < 0 else "bottom"
+            ax4.text(
+                p2, min(88.0, v2 + y_off), " Bear ", color="#ffffff", fontsize=7.0, fontweight="bold",
+                ha="center", va=va_dir, bbox=dict(boxstyle="round,pad=0.20", facecolor="#dc2626", edgecolor="none"),
+                zorder=8, parse_math=False,
+            )
+
+        ax4.set_ylim(5, 95)
+        ax4.set_yticks([RSI_LOWER, 50.0, RSI_UPPER])
+        ax4.set_xticklabels([plot_df.index[i].strftime("%b %d") for i in tick_idx])
+        ax4.legend(
+            loc="upper left", ncol=1, frameon=True, facecolor="#1b202d",
+            edgecolor=grid, labelcolor=text_color, fontsize=7.2,
+        )
+        ax4.text(n + right_pad * 0.06, RSI_UPPER, f" {int(RSI_UPPER)}", color=muted, fontsize=7.6, va="center", ha="left", fontweight="bold", parse_math=False)
+        ax4.text(n + right_pad * 0.06, RSI_LOWER, f" {int(RSI_LOWER)}", color=muted, fontsize=7.6, va="center", ha="left", fontweight="bold", parse_math=False)
+
+        if anchor_x is not None:
+            for ax in (ax2, ax3, ax4):
+                ax.axvline(anchor_x, color=anchor_color, linestyle="--", linewidth=0.9, alpha=0.5)
+
         # Header & subtitle
-        vp_tag = f"{vp['label']} VP + VuManChu" if vp is not None else "VuManChu"
+        vp_tag = f"{vp['label']} VP + Full Confluence" if vp is not None else "Full Confluence"
         fig.suptitle(
             f"{display_ticker} (4H) — {signal['direction']}  |  "
             f"Score {signal['setup_score']}% ({signal['setup_grade']})  |  {vp_tag}",
@@ -1618,7 +1758,7 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
             fontsize=11.0,
             fontweight="bold",
             x=0.03,
-            y=0.97,
+            y=0.975,
             ha="left",
             parse_math=False,
         )
@@ -1629,7 +1769,7 @@ def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[b
             )
             ax1.set_title(subtitle, color=muted, fontsize=8.6, loc="left", pad=8, parse_math=False)
 
-        plt.subplots_adjust(left=0.03, right=0.91, top=0.90, bottom=0.06, hspace=0.08)
+        plt.subplots_adjust(left=0.03, right=0.91, top=0.925, bottom=0.045, hspace=0.10)
         buf = io.BytesIO()
         fig.savefig(buf, format="png", facecolor=bg)
         plt.close(fig)
@@ -1830,5 +1970,95 @@ def run_scanner() -> None:
         logger.warning(f"Pairs unavailable on BloFin/OKX ({len(missing_pairs)}): {', '.join(missing_pairs)}")
 
 
+def run_test_alert() -> None:
+    """Send a single live 4-panel Telegram test alert using the highest-scoring major pair right now."""
+    logger.info("Running TEST ALERT mode (fetching live 4H data for top majors)...")
+    blofin_instruments = fetch_blofin_instruments()
+    candidates = [
+        ("BTC", "Bitcoin"),
+        ("ETH", "Ethereum"),
+        ("SOL", "Solana"),
+        ("XRP", "XRP"),
+        ("DOGE", "Dogecoin"),
+        ("ADA", "Cardano"),
+        ("AVAX", "Avalanche"),
+        ("LINK", "Chainlink"),
+        ("SUI", "Sui"),
+    ]
+
+    best: Optional[Tuple[int, pd.DataFrame, Dict, Dict]] = None
+    lookback_candles = max(1, CONFLUENCE_WINDOW_HOURS // 4)
+
+    for symbol, display_name in candidates:
+        df_4h_raw, tv_symbol, source = fetch_pair_4h_ohlc(symbol, blofin_instruments)
+        if df_4h_raw is None or tv_symbol is None:
+            continue
+        df_4h = calculate_indicators(df_4h_raw)
+        vp = calculate_volume_profile(df_4h, mode=VP_RANGE_MODE)
+        curr = df_4h.iloc[-1]
+        coin = {"symbol": symbol, "name": display_name, "tv_symbol": tv_symbol}
+
+        for direction, is_short in (("BUY WATCH", False), ("SHORT WATCH", True)):
+            snap = _evaluate_direction_snapshot(df_4h, vp, is_short, lookback_candles, 4)
+            opinion = build_setup_opinion(
+                snap["wt_status"],
+                snap["rsi_status"],
+                snap["stoch_status"],
+                snap["vwap_status"],
+                snap["mfi_status"],
+                snap["vp_status"],
+                snap["reversal_status"],
+                snap["setup_score"],
+                snap["setup_grade"],
+                is_short,
+            )
+            signal = {
+                "direction": direction,
+                "price": float(curr["close"]),
+                "wt1": float(curr["wt1"]),
+                "wt2": float(curr["wt2"]),
+                "wt_status": snap["wt_status"],
+                "stoch_status": snap["stoch_status"],
+                "rsi_status": snap["rsi_status"],
+                "vwap_status": snap["vwap_status"],
+                "mfi_status": snap["mfi_status"],
+                "vp_status": snap["vp_status"],
+                "reversal_status": snap["reversal_status"],
+                "setup_score": snap["setup_score"],
+                "setup_grade": snap["setup_grade"],
+                "score_breakdown": snap["score_breakdown"],
+                "setup_opinion": opinion,
+                "confluence_count": sum(
+                    int(st["hit"]) for st in (snap["wt_status"], snap["stoch_status"], snap["rsi_status"])
+                ),
+            }
+            if best is None or signal["setup_score"] > best[0]:
+                best = (signal["setup_score"], df_4h, coin, signal)
+        time.sleep(BLOFIN_REQUEST_DELAY_SECONDS)
+
+    if best is None:
+        logger.error("TEST ALERT failed: could not fetch 4H data for any candidate pair.")
+        return
+
+    score, df_4h, coin, signal = best
+    msg = f"🧪 <b>[TEST ALERT — 4-Panel Preview]</b>\n{format_alert(coin, '4H', signal)}"
+    chart_png = render_alert_chart(df_4h, coin, signal) if SEND_CHART_IMAGE else None
+    if chart_png is not None:
+        sent = send_telegram_photo(chart_png, msg, filename=f"test_{coin['symbol'].lower()}_4h.png")
+    else:
+        sent = send_telegram_message(msg)
+
+    if sent:
+        logger.info(
+            f"TEST ALERT SENT: {coin['symbol']} ({coin['tv_symbol']}) {signal['direction']} "
+            f"— Score {score}% ({signal['setup_grade']})"
+        )
+    else:
+        logger.error("TEST ALERT failed to send to Telegram.")
+
+
 if __name__ == "__main__":
-    run_scanner()
+    if os.getenv("SEND_TEST_ALERT", "").strip().lower() == "true":
+        run_test_alert()
+    else:
+        run_scanner()

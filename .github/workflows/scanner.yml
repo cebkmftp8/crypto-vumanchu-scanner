@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '2 0,4,8,12,16,20 * * *'
   workflow_dispatch:
+    inputs:
+      send_test_alert:
+        description: 'Send a single live 4-panel test alert to Telegram'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   scan:
@@ -24,4 +30,5 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST_ALERT: ${{ inputs.send_test_alert || 'false' }}
         run: python crypto_vumanchu_scanner.py
