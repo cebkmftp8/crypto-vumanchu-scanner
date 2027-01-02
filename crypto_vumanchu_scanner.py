@@ -1,6 +1,8 @@
 import html
+import io
 import logging
 import os
+import re
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -47,12 +49,13 @@ REQUIRE_VWAP_CROSS = False         # True = also require VuManChu VWAP (wt1 - wt
 REQUIRE_MFI_ALIGNED = False        # True = also require Money Flow on matching side of 0 (green for Buy, red for Short)
 
 # Volume Profile (Fixed Range VAH / POC / VAL) Settings
-VP_RANGE_MODE = "prev_week"        # "prev_week" (Mon-Sun UTC), "rolling" (last N candles), or "swing" (auto swing range)
-VP_ROLLING_CANDLES = 180           # Used when VP_RANGE_MODE == "rolling" (180 x 4H = 30 days)
+VP_RANGE_MODE = "swing"            # "prev_week" (Mon-Sun UTC), "rolling" (last N candles), or "swing" (auto swing range)
+VP_ROLLING_CANDLES = 180           # Lookback window for "rolling" and "swing" modes (180 x 4H = 30 days)
 VP_BINS = 50                       # Horizontal price buckets across the range
 VP_VALUE_AREA_PCT = 0.70           # 70% Value Area (TradingView standard)
 REQUIRE_VP_FILTER = True           # True = require price at/beyond VAL (Buy) or VAH (Short) within buffer
 VP_BUFFER_PCT = 1.5                # % buffer inside Value Area (allows near-VAL / near-VAH entries)
+SEND_CHART_IMAGE = True            # True = attach dark-mode 4H Volume Profile + VuManChu chart snapshot to Telegram alerts
 
 # Exchange & Rate Limit Settings (No API keys required)
 BLOFIN_REQUEST_DELAY_SECONDS = 0.25
@@ -610,6 +613,15 @@ def calculate_volume_profile(
         "vah": float(bin_edges[high_idx + 1]),
         "label": label,
         "candles": len(range_df),
+        "anchor_ts": range_df.index[0],
+        "end_ts": range_df.index[-1],
+        "range_low": price_min,
+        "range_high": price_max,
+        "bin_edges": bin_edges,
+        "bin_vols": bin_vols,
+        "low_idx": low_idx,
+        "high_idx": high_idx,
+        "poc_idx": poc_idx,
     }
 
 
@@ -677,6 +689,16 @@ def _evaluate_vp_position(
         "poc": poc,
         "vah": vah,
         "label": vp["label"],
+        "candles": vp["candles"],
+        "anchor_ts": vp["anchor_ts"],
+        "end_ts": vp["end_ts"],
+        "range_low": vp["range_low"],
+        "range_high": vp["range_high"],
+        "bin_edges": vp["bin_edges"],
+        "bin_vols": vp["bin_vols"],
+        "low_idx": vp["low_idx"],
+        "high_idx": vp["high_idx"],
+        "poc_idx": vp["poc_idx"],
         "passes": passes,
         "zone": zone,
         "beyond_pct": beyond_pct,
@@ -926,14 +948,399 @@ def send_telegram_message(text: str) -> bool:
         return False
 
 
+def _plain_text_length(html_text: str) -> int:
+    """Estimate Telegram's parsed plain-text caption length (limit: 1024 chars)."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", html_text)))
+
+
+def send_telegram_photo(image_bytes: bytes, caption: str, filename: str = "chart.png") -> bool:
+    """Send a PNG chart snapshot with HTML caption via Telegram Bot API, falling back cleanly if needed."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.error("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID.")
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    fits_caption = _plain_text_length(caption) <= 1024
+    photo_caption = caption if fits_caption else caption.splitlines()[0]
+
+    try:
+        resp = requests.post(
+            url,
+            data={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "caption": photo_caption,
+                "parse_mode": "HTML",
+            },
+            files={"photo": (filename, image_bytes, "image/png")},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        if not fits_caption:
+            return send_telegram_message(caption)
+        return True
+    except Exception as exc:
+        logger.warning(f"Failed to send Telegram photo ({exc}); falling back to text alert.")
+        return send_telegram_message(caption)
+
+
 def _format_price(price: float) -> str:
-    if price < 0.0001:
+    abs_p = abs(price)
+    if abs_p < 0.0001:
         return f"${price:,.8f}"
-    if price < 0.01:
+    if abs_p < 0.01:
         return f"${price:,.6f}"
-    if price < 10:
+    if abs_p < 10:
         return f"${price:,.4f}"
     return f"${price:,.2f}"
+
+
+def _format_vp_range(vp: Dict) -> str:
+    anchor_ts = vp.get("anchor_ts")
+    end_ts = vp.get("end_ts")
+    if anchor_ts is None or end_ts is None:
+        return ""
+    return f"{anchor_ts.strftime('%b %d %H:%M')} → {end_ts.strftime('%b %d %H:%M UTC')}"
+
+
+def render_alert_chart(df: pd.DataFrame, coin: Dict, signal: Dict) -> Optional[bytes]:
+    """
+    Render a dark-mode 4H chart PNG (Option 2) with:
+      - Top panel: Candlesticks + shaded Fixed Range Volume Profile + VAH / POC / VAL lines & anchor
+      - Bottom panel: Synced VuManChu Cipher B (Money Flow area, WT1/WT2 waves, VWAP, ±45 barriers)
+    Returns PNG bytes in memory, or None if matplotlib is unavailable or rendering fails.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.patches as patches
+        import matplotlib.pyplot as plt
+        from matplotlib.ticker import FuncFormatter
+    except Exception as exc:
+        logger.warning(f"Chart rendering skipped (matplotlib unavailable): {exc}")
+        return None
+
+    try:
+        bg = "#131722"
+        grid = "#232836"
+        text_color = "#d1d4dc"
+        muted = "#787b86"
+        up_color = "#26a69a"
+        down_color = "#ef5350"
+        vah_color = "#f23645"
+        poc_color = "#ff9800"
+        val_color = "#089981"
+        vp_va_color = "#3b82f6"
+        vp_out_color = "#334155"
+        anchor_color = "#64748b"
+
+        vp = signal.get("vp_status")
+        is_short = "SHORT" in signal["direction"]
+        tv_symbol = coin.get("tv_symbol", f"{coin['symbol']}USDT.P")
+        display_ticker = tv_symbol.split(":", 1)[1] if ":" in tv_symbol else tv_symbol
+
+        # Show ~25 candles of lead-in context before the Volume Profile anchor
+        if vp is not None and vp.get("anchor_ts") is not None:
+            anchor_full = int(df.index.get_indexer([vp["anchor_ts"]], method="nearest")[0])
+            start_idx = max(0, anchor_full - 25)
+        else:
+            start_idx = max(0, len(df) - 100)
+        plot_df = df.iloc[start_idx:]
+        n = len(plot_df)
+        if n < 10:
+            return None
+
+        xs = np.arange(n)
+        opens = plot_df["open"].to_numpy(dtype=float)
+        highs = plot_df["high"].to_numpy(dtype=float)
+        lows = plot_df["low"].to_numpy(dtype=float)
+        closes = plot_df["close"].to_numpy(dtype=float)
+
+        fig, (ax1, ax2) = plt.subplots(
+            2,
+            1,
+            figsize=(10.5, 7.6),
+            dpi=150,
+            gridspec_kw={"height_ratios": [2.2, 1.0], "hspace": 0.08},
+        )
+        fig.patch.set_facecolor(bg)
+        ax1.set_facecolor(bg)
+        ax2.set_facecolor(bg)
+
+        plot_low = float(np.nanmin(lows))
+        plot_high = float(np.nanmax(highs))
+        if vp is not None:
+            plot_low = min(plot_low, vp["range_low"], vp["val"])
+            plot_high = max(plot_high, vp["range_high"], vp["vah"])
+        price_span = max(plot_high - plot_low, abs(plot_high) * 0.01, 1e-12)
+
+        y_lo = max(plot_low * 0.5, plot_low - price_span * (0.18 if not is_short else 0.10))
+        y_hi = plot_high + price_span * (0.18 if is_short else 0.10)
+        right_pad = max(14.0, n * 0.22)
+
+        # --- Top Panel: Fixed Range Volume Profile overlay ---
+        anchor_x: Optional[int] = None
+        if vp is not None and vp.get("anchor_ts") is not None:
+            anchor_x = int(plot_df.index.get_indexer([vp["anchor_ts"]], method="nearest")[0])
+
+            # Shaded active range box + subtle Value Area band
+            ax1.add_patch(
+                patches.Rectangle(
+                    (anchor_x - 0.5, vp["range_low"]),
+                    (n - 1 - anchor_x) + 1.0,
+                    vp["range_high"] - vp["range_low"],
+                    facecolor="#1e293b",
+                    edgecolor="none",
+                    alpha=0.25,
+                    zorder=1,
+                )
+            )
+            ax1.add_patch(
+                patches.Rectangle(
+                    (anchor_x - 0.5, vp["val"]),
+                    (n - 1 - anchor_x) + 1.0,
+                    vp["vah"] - vp["val"],
+                    facecolor="#2563eb",
+                    edgecolor="none",
+                    alpha=0.07,
+                    zorder=1,
+                )
+            )
+
+            # Vertical anchor line + timestamp badge
+            ax1.axvline(anchor_x, color=anchor_color, linestyle="--", linewidth=1.1, alpha=0.85, zorder=2)
+            ax1.text(
+                anchor_x + max(0.8, n * 0.01),
+                y_hi - (y_hi - y_lo) * 0.04,
+                f"Anchor: {vp['anchor_ts'].strftime('%b %d %H:%M UTC')}",
+                color="#cbd5e1",
+                fontsize=8.3,
+                fontweight="bold",
+                va="top",
+                ha="left",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#1e293b", edgecolor="#475569", alpha=0.9),
+                zorder=7,
+                parse_math=False,
+            )
+
+            # Horizontal Volume Profile bars anchored at anchor_x
+            bin_vols = vp.get("bin_vols")
+            bin_edges = vp.get("bin_edges")
+            if bin_vols is not None and bin_edges is not None and len(bin_vols) > 0:
+                max_vol = float(np.max(bin_vols))
+                if max_vol > 0.0:
+                    max_bar_width = max(8.0, (n - anchor_x) * 0.28)
+                    bin_step = float(bin_edges[1] - bin_edges[0])
+                    bin_h = bin_step * 0.86
+                    for b in range(len(bin_vols)):
+                        w = (float(bin_vols[b]) / max_vol) * max_bar_width
+                        y0 = float(bin_edges[b]) + bin_step * 0.07
+                        if b == vp["poc_idx"]:
+                            col, alp = poc_color, 0.72
+                        elif vp["low_idx"] <= b <= vp["high_idx"]:
+                            col, alp = vp_va_color, 0.48
+                        else:
+                            col, alp = vp_out_color, 0.35
+                        ax1.add_patch(
+                            patches.Rectangle(
+                                (anchor_x, y0), w, bin_h, facecolor=col, edgecolor="none", alpha=alp, zorder=3
+                            )
+                        )
+
+            # VAH / POC / VAL horizontal lines + de-overlapped price pills
+            line_end = n + right_pad * 0.14
+            ax1.hlines(vp["vah"], anchor_x, line_end, colors=vah_color, linestyles="--", linewidth=1.3, zorder=6)
+            ax1.hlines(vp["poc"], anchor_x, line_end, colors=poc_color, linestyles="-", linewidth=1.5, zorder=6)
+            ax1.hlines(vp["val"], anchor_x, line_end, colors=val_color, linestyles="--", linewidth=1.3, zorder=6)
+
+            pills = sorted(
+                [
+                    (vp["val"], "VAL", val_color),
+                    (vp["poc"], "POC", poc_color),
+                    (vp["vah"], "VAH", vah_color),
+                ],
+                key=lambda item: item[0],
+            )
+            min_sep = (y_hi - y_lo) * 0.068
+            pill_ys = [p[0] for p in pills]
+            for i in range(1, len(pill_ys)):
+                if pill_ys[i] - pill_ys[i - 1] < min_sep:
+                    pill_ys[i] = pill_ys[i - 1] + min_sep
+            if pill_ys[-1] > y_hi - min_sep * 0.4:
+                shift = pill_ys[-1] - (y_hi - min_sep * 0.4)
+                pill_ys = [py - shift for py in pill_ys]
+
+            tag_x = n + right_pad * 0.06
+            for (true_y, lbl, col), draw_y in zip(pills, pill_ys):
+                ax1.text(
+                    tag_x,
+                    draw_y,
+                    f" {lbl} {_format_price(true_y)} ",
+                    color="#ffffff",
+                    fontsize=8.0,
+                    fontweight="bold",
+                    va="center",
+                    ha="left",
+                    bbox=dict(boxstyle="round,pad=0.22", facecolor=col, edgecolor="none"),
+                    zorder=8,
+                    parse_math=False,
+                )
+
+        # --- Top Panel: Candlesticks ---
+        min_body = price_span * 0.0025
+        for i in range(n):
+            c = up_color if closes[i] >= opens[i] else down_color
+            ax1.plot([i, i], [lows[i], highs[i]], color=c, linewidth=0.9, zorder=4)
+            body_lo = min(opens[i], closes[i])
+            body_h = max(abs(closes[i] - opens[i]), min_body)
+            ax1.add_patch(
+                patches.Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=c, edgecolor=c, linewidth=0.5, zorder=5)
+            )
+
+        # Signal marker + current price callout on the latest closed candle
+        curr_price = float(closes[-1])
+        marker_offset = (y_hi - y_lo) * 0.032
+        text_offset = (y_hi - y_lo) * 0.062
+        if is_short:
+            ax1.scatter([n - 1], [highs[-1] + marker_offset], marker="v", s=70, color=down_color, zorder=9)
+            ax1.text(
+                n - 1,
+                highs[-1] + text_offset,
+                f"SHORT WATCH\n{_format_price(curr_price)}",
+                color=down_color,
+                fontsize=7.9,
+                fontweight="bold",
+                ha="center",
+                va="bottom",
+                zorder=9,
+                parse_math=False,
+            )
+        else:
+            ax1.scatter([n - 1], [lows[-1] - marker_offset], marker="^", s=70, color=up_color, zorder=9)
+            ax1.text(
+                n - 1,
+                lows[-1] - text_offset,
+                f"BUY WATCH\n{_format_price(curr_price)}",
+                color=up_color,
+                fontsize=7.9,
+                fontweight="bold",
+                ha="center",
+                va="top",
+                zorder=9,
+                parse_math=False,
+            )
+
+        ax1.set_xlim(-2, n + right_pad)
+        ax1.set_ylim(y_lo, y_hi)
+        ax1.yaxis.tick_right()
+        ax1.yaxis.set_major_formatter(FuncFormatter(lambda y, _: _format_price(y)))
+        ax1.tick_params(axis="y", colors=muted, labelsize=8.2)
+        ax1.tick_params(axis="x", colors=muted, labelsize=8.2)
+        ax1.grid(True, color=grid, linestyle="-", linewidth=0.6, alpha=0.8)
+        for spine in ax1.spines.values():
+            spine.set_color(grid)
+
+        tick_idx = np.linspace(0, n - 1, min(6, n), dtype=int)
+        ax1.set_xticks(tick_idx)
+        ax1.set_xticklabels([])
+
+        # --- Bottom Panel: VuManChu Cipher B (Money Flow, WT1/WT2, VWAP) ---
+        wt1 = plot_df["wt1"].to_numpy(dtype=float)
+        wt2 = plot_df["wt2"].to_numpy(dtype=float)
+        vwap = plot_df["wt_vwap"].to_numpy(dtype=float)
+        mfi = plot_df["mfi"].to_numpy(dtype=float)
+
+        mfi_scaled = np.where(np.isnan(mfi), 0.0, mfi * 2.2)
+        ax2.fill_between(xs, 0, np.where(mfi_scaled >= 0, mfi_scaled, 0), color="#10b981", alpha=0.22, label="Money Flow (+)")
+        ax2.fill_between(xs, 0, np.where(mfi_scaled < 0, mfi_scaled, 0), color="#ef4444", alpha=0.22, label="Money Flow (-)")
+        ax2.fill_between(xs, 0, np.nan_to_num(wt1, nan=0.0), color="#38bdf8", alpha=0.18)
+        ax2.plot(xs, wt1, color="#7dd3fc", linewidth=1.25, label="WT1")
+        ax2.plot(xs, wt2, color="#2563eb", linewidth=1.25, label="WT2")
+        ax2.plot(xs, vwap, color="#facc15", linewidth=1.2, alpha=0.95, label="VWAP")
+
+        ax2.axhline(UPPER_THRESHOLD, color=down_color, linestyle="--", linewidth=0.9, alpha=0.75)
+        ax2.axhline(0.0, color=muted, linestyle="-", linewidth=0.8, alpha=0.7)
+        ax2.axhline(LOWER_THRESHOLD, color=up_color, linestyle="--", linewidth=0.9, alpha=0.75)
+
+        if anchor_x is not None:
+            ax2.axvline(anchor_x, color=anchor_color, linestyle="--", linewidth=1.0, alpha=0.6)
+
+        if not np.isnan(wt2[-1]):
+            dot_color = "#ef4444" if is_short else "#22c55e"
+            ax2.scatter([n - 1], [wt2[-1]], s=55, color=dot_color, edgecolor="#ffffff", linewidth=0.8, zorder=7)
+
+        wt_abs_max = float(
+            np.nanmax(
+                np.abs(
+                    np.concatenate(
+                        [
+                            np.nan_to_num(wt1, nan=0.0),
+                            np.nan_to_num(wt2, nan=0.0),
+                            np.array([75.0]),
+                        ]
+                    )
+                )
+            )
+        )
+        wt_ylim = max(85.0, min(130.0, wt_abs_max + 12.0))
+        ax2.set_xlim(-2, n + right_pad)
+        ax2.set_ylim(-wt_ylim, wt_ylim)
+        ax2.yaxis.tick_right()
+        ax2.set_yticks([LOWER_THRESHOLD, 0.0, UPPER_THRESHOLD])
+        ax2.tick_params(axis="y", colors=muted, labelsize=8.2)
+        ax2.tick_params(axis="x", colors=muted, labelsize=8.2)
+        ax2.grid(True, color=grid, linestyle="-", linewidth=0.6, alpha=0.8)
+        for spine in ax2.spines.values():
+            spine.set_color(grid)
+
+        ax2.set_xticks(tick_idx)
+        ax2.set_xticklabels([plot_df.index[i].strftime("%b %d") for i in tick_idx])
+        ax2.legend(
+            loc="upper left",
+            ncol=5,
+            frameon=True,
+            facecolor="#1b202d",
+            edgecolor=grid,
+            labelcolor=text_color,
+            fontsize=7.5,
+        )
+        ax2.text(
+            n + right_pad * 0.06, UPPER_THRESHOLD, f" +{int(UPPER_THRESHOLD)}",
+            color=down_color, fontsize=8.0, va="center", ha="left", fontweight="bold", parse_math=False,
+        )
+        ax2.text(
+            n + right_pad * 0.06, LOWER_THRESHOLD, f" {int(LOWER_THRESHOLD)}",
+            color=up_color, fontsize=8.0, va="center", ha="left", fontweight="bold", parse_math=False,
+        )
+
+        # Header & subtitle
+        vp_tag = f"{vp['label']} VP + VuManChu" if vp is not None else "VuManChu"
+        fig.suptitle(
+            f"{display_ticker} (4H) — {signal['direction']}  |  "
+            f"Score {signal['setup_score']}% ({signal['setup_grade']})  |  {vp_tag}",
+            color=text_color,
+            fontsize=11.0,
+            fontweight="bold",
+            x=0.03,
+            y=0.97,
+            ha="left",
+            parse_math=False,
+        )
+        if vp is not None:
+            subtitle = (
+                f"Range: {_format_vp_range(vp)}  |  "
+                f"VAL {_format_price(vp['val'])}  •  POC {_format_price(vp['poc'])}  •  VAH {_format_price(vp['vah'])}"
+            )
+            ax1.set_title(subtitle, color=muted, fontsize=8.6, loc="left", pad=8, parse_math=False)
+
+        plt.subplots_adjust(left=0.03, right=0.91, top=0.90, bottom=0.06, hspace=0.08)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg)
+        plt.close(fig)
+        buf.seek(0)
+        return buf.getvalue()
+    except Exception as exc:
+        logger.warning(f"Failed to render alert chart for {coin.get('symbol')}: {exc}")
+        return None
 
 
 def _format_reading_line(label: str, current_text: str, status: Dict, show_plus: bool = False) -> str:
@@ -1021,9 +1428,12 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
 
     vp = signal.get("vp_status")
     if vp is not None:
+        range_str = _format_vp_range(vp)
+        range_line = f"📅 Range: {html.escape(range_str)}\n" if range_str else ""
         vp_block = (
             f"\n──────────────────\n"
             f"<b>Volume Profile ({html.escape(vp['label'])}):</b>\n"
+            f"{range_line}"
             f"📍 {html.escape(vp['position_text'])}\n"
             f"VAL {_format_price(vp['val'])} | POC {_format_price(vp['poc'])} | VAH {_format_price(vp['vah'])}"
         )
@@ -1061,6 +1471,7 @@ def run_scanner() -> None:
         f"Scanning {len(BITFUNDED_PAIRS)} pairs on 4H "
         f"(full_confluence={REQUIRE_FULL_CONFLUENCE}, "
         f"vp_mode={VP_RANGE_MODE}, vp_filter={REQUIRE_VP_FILTER} ±{VP_BUFFER_PCT}%, "
+        f"chart_image={SEND_CHART_IMAGE}, "
         f"vwap_filter={REQUIRE_VWAP_CROSS}, mfi_filter={REQUIRE_MFI_ALIGNED})..."
     )
 
@@ -1080,7 +1491,13 @@ def run_scanner() -> None:
 
         for signal in check_confluence_signals(df_4h, timeframe_hours=4, drop_last_unconfirmed=False):
             msg = format_alert(coin, "4H", signal)
-            if send_telegram_message(msg):
+            chart_png = render_alert_chart(df_4h, coin, signal) if SEND_CHART_IMAGE else None
+            if chart_png is not None:
+                sent = send_telegram_photo(chart_png, msg, filename=f"{symbol.lower()}_4h.png")
+            else:
+                sent = send_telegram_message(msg)
+
+            if sent:
                 alerts_sent += 1
                 logger.info(
                     f"ALERT SENT: {symbol} ({source.upper()}) {signal['direction']} "

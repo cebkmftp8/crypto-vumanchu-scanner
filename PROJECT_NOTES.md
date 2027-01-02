@@ -10,7 +10,7 @@ An automated Python scanner scheduled via GitHub Actions that scans the exact **
   - **Bitfunded Watchlist (`BITFUNDED_PAIRS`):** Exact 94 pairs tradeable on Bitfunded (72 crypto + 22 TradFi/commodities/stocks/pre-IPO)
   - **BloFin Public Market API (Primary):** Preloads live USDT perpetual instruments and fetches 200 confirmed closed 4H OHLC candles (matches TradingView `BLOFIN:<PAIR>.P` charts directly, handles `1000`-prefixed contracts automatically)
   - **OKX Public Market API (Automatic Fallback):** Covers any pair missing on BloFin via `OKX:<PAIR>.P` perpetual swap candles
-- **Notifications:** Telegram Bot API (HTML format, compact alert with coin-first header, iOS Universal Link `/symbols/.../?exchange=...` + web chart link, core indicator readings, and Market Cipher VWAP / Money Flow neutral-zone status)
+- **Notifications:** Telegram Bot API (`sendPhoto` with HTML caption + automatic `sendMessage` fallback; dark-mode 4H chart snapshot showing candles, shaded Fixed Range Volume Profile, `VAH`/`POC`/`VAL`, and synced VuManChu Cipher B panel, plus coin-first header, iOS Universal Link `/symbols/.../?exchange=...` + web chart link, core indicator readings, Market Cipher VWAP / Money Flow neutral-zone status, and exact VP anchor range timestamps)
 - **OS / Dev Environment:** Windows (multi-monitor setup) + iOS (Telegram + TradingView mobile app)
 
 ## Trading Rules & Logic
@@ -24,8 +24,9 @@ An automated Python scanner scheduled via GitHub Actions that scans the exact **
   - Optional toggles `REQUIRE_VWAP_CROSS` and `REQUIRE_MFI_ALIGNED` default to `False` (info-only) so 4H alerts stay steady rather than getting starved by the slower 60-candle (10-day) Money Flow SMA.
 - **Fixed Range Volume Profile (`VAH`, `POC`, `VAL`):**
   - Built directly from BloFin/OKX 4H candle volume (`VP_BINS = 50`, `70%` Value Area).
-  - Supports three range modes via `VP_RANGE_MODE`: `"prev_week"` (default — completed Mon–Sun UTC week), `"rolling"` (`VP_ROLLING_CANDLES = 180` / 30 days), and `"swing"` (auto-anchored from recent major swing high/low).
+  - Supports three range modes via `VP_RANGE_MODE`: `"swing"` (default — auto-anchored from the major swing high/low within the last 30 days / `180` 4H candles), `"prev_week"` (completed Mon–Sun UTC week), and `"rolling"` (`VP_ROLLING_CANDLES = 180` / 30 days).
   - **Hard Filter (`REQUIRE_VP_FILTER = True`, `VP_BUFFER_PCT = 1.5`):** Requires price to be at/below `VAL + 1.5%` for Buy Watch or at/above `VAH - 1.5%` for Short Watch, filtering out mid-range Value Area chop while catching SFP sweeps.
+  - **Chart Snapshot (`SEND_CHART_IMAGE = True`):** Renders a dark-mode 4H PNG (`matplotlib`) with candlesticks, shaded swing range, horizontal Volume Profile bars (`VAL`/`POC`/`VAH`), and synced VuManChu Cipher B bottom panel, attached directly to Telegram alerts alongside the exact anchor UTC range dates.
 - **Setup Confluence Score (`0–100%`, Grades `A+` / `A` / `B` / `C`):**
   - Transparent 100-point confluence rating across WaveTrend (`20`), RSI (`15`), Stoch RSI (`15`), VWAP (`15`), Money Flow (`15`), and Volume Profile location (`20`).
 - **Confluence Rule:** `CONFLUENCE_WINDOW_HOURS = 12` (`3` closed candles on 4H) with `REQUIRE_FULL_CONFLUENCE = True` by default—fires once on the first closed 4H candle where all 3 core indicators have hit their barriers within the last 12 hours (and Volume Profile passes).
