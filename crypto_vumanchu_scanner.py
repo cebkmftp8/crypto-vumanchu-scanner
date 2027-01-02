@@ -176,6 +176,43 @@ SYMBOL_ALIASES: Dict[str, List[str]] = {
     "PEPE": ["PEPE", "1000PEPE"],
 }
 
+# Verified TradingView chart overrides (longest-history native TradFi + 1000-prefixed Binance perps).
+# All other pairs default to BINANCE:<SYMBOL>USDT.P (verified 72/72 crypto + 3/3 Pre-IPO perps).
+TRADINGVIEW_SYMBOL_OVERRIDES: Dict[str, str] = {
+    # 1000-prefixed Binance USDT perpetuals
+    "SHIB": "BINANCE:1000SHIBUSDT.P",
+    "BONK": "BINANCE:1000BONKUSDT.P",
+    "FLOKI": "BINANCE:1000FLOKIUSDT.P",
+    "PEPE": "BINANCE:1000PEPEUSDT.P",
+    # Native Metals & Energy (decades of history)
+    "XAU": "OANDA:XAUUSD",
+    "XAG": "OANDA:XAGUSD",
+    "XPT": "OANDA:XPTUSD",
+    "COPPER": "OANDA:XCUUSD",
+    "CL": "TVC:USOIL",
+    "BZ": "TVC:UKOIL",
+    "NATGAS": "OANDA:NATGASUSD",
+    # Native US Stocks & ETFs
+    "TSLA": "NASDAQ:TSLA",
+    "HOOD": "NASDAQ:HOOD",
+    "MSTR": "NASDAQ:MSTR",
+    "AMZN": "NASDAQ:AMZN",
+    "AAPL": "NASDAQ:AAPL",
+    "META": "NASDAQ:META",
+    "QQQ": "NASDAQ:QQQ",
+    "SPY": "AMEX:SPY",
+    "NVDA": "NASDAQ:NVDA",
+    "GOOGL": "NASDAQ:GOOGL",
+    "MSFT": "NASDAQ:MSFT",
+    "NFLX": "NASDAQ:NFLX",
+}
+
+
+def resolve_tradingview_symbol(symbol: str) -> str:
+    """Resolve the preferred longest-history TradingView chart symbol for a Bitfunded pair."""
+    return TRADINGVIEW_SYMBOL_OVERRIDES.get(symbol, f"BINANCE:{symbol}USDT.P")
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -310,11 +347,12 @@ def fetch_pair_4h_ohlc(
         if direct not in blofin_candidates:
             blofin_candidates.append(direct)
 
+    tv_symbol = resolve_tradingview_symbol(symbol)
+
     for inst_id in blofin_candidates:
         df = fetch_blofin_ohlc(inst_id, bar="4H", limit=200)
         if df is not None:
-            tv_ticker = f"{inst_id.replace('-', '')}.P"
-            return df, f"BLOFIN:{tv_ticker}", "blofin"
+            return df, tv_symbol, "blofin"
         time.sleep(BLOFIN_REQUEST_DELAY_SECONDS)
 
     # 3. Fallback to OKX USDT perpetual swap (covers extra TradFi / pre-IPO pairs if missing on BloFin)
@@ -322,7 +360,7 @@ def fetch_pair_4h_ohlc(
         okx_inst_id = f"{alias}-USDT-SWAP"
         df = fetch_okx_ohlc(okx_inst_id, bar="4H", limit=200)
         if df is not None:
-            return df, f"OKX:{alias}USDT.P", "okx"
+            return df, tv_symbol, "okx"
         time.sleep(OKX_REQUEST_DELAY_SECONDS)
 
     return None, None, None

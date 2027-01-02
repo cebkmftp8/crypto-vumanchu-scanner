@@ -8,9 +8,10 @@ An automated Python scanner scheduled via GitHub Actions that scans the exact **
 - **Scheduler:** GitHub Actions workflow (`.github/workflows/scanner.yml`, runs every 4 hours at `:02` on `00, 04, 08, 12, 16, 20 UTC` — 2 minutes after each 4H candle close — plus manual `workflow_dispatch`)
 - **Market Data (Zero API Keys Required):**
   - **Bitfunded Watchlist (`BITFUNDED_PAIRS`):** Exact 94 pairs tradeable on Bitfunded (72 crypto + 22 TradFi/commodities/stocks/pre-IPO)
-  - **BloFin Public Market API (Primary):** Preloads live USDT perpetual instruments and fetches 200 confirmed closed 4H OHLC candles (matches TradingView `BLOFIN:<PAIR>.P` charts directly, handles `1000`-prefixed contracts automatically)
-  - **OKX Public Market API (Automatic Fallback):** Covers any pair missing on BloFin via `OKX:<PAIR>.P` perpetual swap candles
-- **Notifications:** Telegram Bot API (`sendPhoto` with HTML caption + automatic `sendMessage` fallback; dark-mode 4H chart snapshot showing candles, shaded Fixed Range Volume Profile, `VAH`/`POC`/`VAL`, and synced VuManChu Cipher B panel, plus coin-first header, iOS Universal Link `/symbols/.../?exchange=...` + web chart link, core indicator readings, Market Cipher VWAP / Money Flow neutral-zone status, and exact VP anchor range timestamps)
+  - **BloFin Public Market API (Primary):** Preloads live USDT perpetual instruments and fetches 200 confirmed closed 4H OHLC candles for scanning & PNG snapshots (handles `1000`-prefixed contracts automatically)
+  - **OKX Public Market API (Automatic Fallback):** Covers any pair missing on BloFin via OKX perpetual swap candles
+  - **TradingView Chart Links (`resolve_tradingview_symbol`):** Maps all 72 crypto pairs + 3 Pre-IPO perps (`SPCX`, `OPENAI`, `ANT`) to **`BINANCE` USDT perpetuals** (2019+ history, including `1000`-prefixed contracts), 12 US stocks/ETFs to native **`NASDAQ:` / `AMEX:`**, and 7 metals/energy contracts to native **`OANDA:` / `TVC:`** for maximum historical chart depth.
+- **Notifications:** Telegram Bot API (`sendPhoto` with HTML caption + automatic `sendMessage` fallback; dark-mode 4H chart snapshot showing candles, shaded Fixed Range Volume Profile, `VAH`/`POC`/`VAL`, and synced VuManChu Cipher B panel, plus coin-first header, iOS Universal Link `/symbols/.../?exchange=...` + web chart link, core indicator readings, Market Cipher VWAP / Money Flow neutral-zone status, exact VP anchor range timestamps, and plain-English Why Buy/Short opinion)
 - **OS / Dev Environment:** Windows (multi-monitor setup) + iOS (Telegram + TradingView mobile app)
 
 ## Trading Rules & Logic
