@@ -56,6 +56,7 @@ VP_VALUE_AREA_PCT = 0.70           # 70% Value Area (TradingView standard)
 REQUIRE_VP_FILTER = True           # True = require price at/beyond VAL (Buy) or VAH (Short) within buffer
 VP_BUFFER_PCT = 1.5                # % buffer inside Value Area (allows near-VAL / near-VAH entries)
 SEND_CHART_IMAGE = True            # True = attach dark-mode 4H Volume Profile + VuManChu chart snapshot to Telegram alerts
+MIN_ALERT_SCORE = 62               # Minimum Setup Score to send Telegram alert (62 = B/A/A+ only; 78 = A/A+; 0 = all)
 
 # Exchange & Rate Limit Settings (No API keys required)
 BLOFIN_REQUEST_DELAY_SECONDS = 0.25
@@ -706,6 +707,119 @@ def _evaluate_vp_position(
     }
 
 
+def _linear_scale(value: float, start: float, full: float, max_pts: float) -> float:
+    """Smoothly map value in [start, full] onto [0.0, max_pts], clamped at both ends."""
+    if full == start:
+        return max_pts if value >= full else 0.0
+    ratio = (value - start) / (full - start)
+    return max(0.0, min(1.0, ratio)) * max_pts
+
+
+def _detect_fractal_divergence(
+    closed: pd.DataFrame,
+    osc_col: str,
+    is_short: bool,
+    recent_bars: int = 6,
+    min_sep: int = 5,
+    max_sep: int = 60,
+) -> bool:
+    """
+    Detect a confirmed regular 5-bar fractal divergence on `osc_col` (matches VuManChu fractals):
+    - Buy (bullish):  Price Lower Low  + Oscillator Higher Low
+    - Short (bearish): Price Higher High + Oscillator Lower High
+    Requires the newer confirmed pivot to fall within `recent_bars` of the latest closed bar.
+    """
+    n = len(closed)
+    if n < min_sep + 6 or osc_col not in closed.columns:
+        return False
+
+    osc = closed[osc_col].to_numpy(dtype=float)
+    price = closed["high" if is_short else "low"].to_numpy(dtype=float)
+
+    pivots: List[int] = []
+    start_i = max(2, n - (max_sep + recent_bars + 4))
+    for i in range(start_i, n - 2):
+        window = osc[i - 2 : i + 3]
+        if np.isnan(window).any():
+            continue
+        if is_short:
+            if window[0] < window[2] and window[1] < window[2] and window[2] > window[3] and window[2] > window[4]:
+                pivots.append(i)
+        else:
+            if window[0] > window[2] and window[1] > window[2] and window[2] < window[3] and window[2] < window[4]:
+                pivots.append(i)
+
+    if len(pivots) < 2:
+        return False
+
+    curr_piv = pivots[-1]
+    # A 5-bar fractal confirms 2 candles after the pivot; require it to be recent
+    if (n - 1) - curr_piv > recent_bars + 2:
+        return False
+
+    for prev_piv in reversed(pivots[:-1]):
+        sep = curr_piv - prev_piv
+        if sep < min_sep:
+            continue
+        if sep > max_sep:
+            break
+        if is_short:
+            if price[curr_piv] > price[prev_piv] and osc[curr_piv] < osc[prev_piv]:
+                return True
+        else:
+            if price[curr_piv] < price[prev_piv] and osc[curr_piv] > osc[prev_piv]:
+                return True
+    return False
+
+
+def _detect_reversal_status(
+    closed: pd.DataFrame,
+    is_short: bool,
+    lookback_candles: int,
+    timeframe_hours: int,
+) -> Dict:
+    """Detect WaveTrend cross/curl and confirmed regular WT / RSI divergences."""
+    wt1 = closed["wt1"]
+    wt2 = closed["wt2"]
+    prev_wt1 = wt1.shift(1)
+    prev_wt2 = wt2.shift(1)
+
+    if is_short:
+        cross_mask = (prev_wt1 >= prev_wt2) & (wt1 < wt2)
+    else:
+        cross_mask = (prev_wt1 <= prev_wt2) & (wt1 > wt2)
+
+    recent_cross = cross_mask.iloc[-lookback_candles:]
+    wt_cross_now = bool(recent_cross.iloc[-1])
+    wt_cross_in_window = bool(recent_cross.any())
+    wt_cross_hours_ago = None
+    if wt_cross_in_window:
+        last_pos = int(np.flatnonzero(recent_cross.to_numpy(dtype=bool))[-1])
+        wt_cross_hours_ago = ((len(recent_cross) - 1) - last_pos) * timeframe_hours
+
+    wt_curling = False
+    if len(closed) >= 2 and not pd.isna(wt1.iloc[-1]) and not pd.isna(wt1.iloc[-2]):
+        curr_vwap = float(closed["wt_vwap"].iloc[-1])
+        prev_vwap = float(closed["wt_vwap"].iloc[-2])
+        if is_short:
+            wt_curling = (float(wt1.iloc[-1]) < float(wt1.iloc[-2])) and (curr_vwap < prev_vwap)
+        else:
+            wt_curling = (float(wt1.iloc[-1]) > float(wt1.iloc[-2])) and (curr_vwap > prev_vwap)
+
+    recent_div_bars = max(lookback_candles + 3, 6)
+    wt_div = _detect_fractal_divergence(closed, "wt2", is_short, recent_bars=recent_div_bars)
+    rsi_div = _detect_fractal_divergence(closed, "rsi", is_short, recent_bars=recent_div_bars)
+
+    return {
+        "wt_cross_now": wt_cross_now,
+        "wt_cross_in_window": wt_cross_in_window,
+        "wt_cross_hours_ago": wt_cross_hours_ago,
+        "wt_curling": wt_curling,
+        "wt_div": wt_div,
+        "rsi_div": rsi_div,
+    }
+
+
 def calculate_setup_score(
     wt_status: Dict,
     rsi_status: Dict,
@@ -713,81 +827,255 @@ def calculate_setup_score(
     vwap_status: Dict,
     mfi_status: Dict,
     vp_status: Optional[Dict],
+    reversal_status: Optional[Dict],
     is_short: bool,
-) -> Tuple[int, str]:
+) -> Tuple[int, str, Dict]:
     """
-    Calculate a transparent 0-100% Setup Confluence Score + Grade (A+ / A / B / C)
-    across all 6 strategy pillars: WaveTrend (20), RSI (15), Stoch RSI (15),
-    VWAP (15), Money Flow (15), and Volume Profile VAH/VAL (20).
+    Calculate a strict, continuous 0-100% Setup Confluence Score + Grade (A+ / A / B / C)
+    across 5 weighted pillars (eliminating free participation points):
+      1. Oscillator Depth (30 pts): continuous linear depth beyond barriers + in-zone freshness
+      2. VWAP Confirmation (15 pts): rewards zero-line cross & aligned slope; 0 if fighting
+      3. Money Flow Alignment (15 pts): strict penalty when wrong side of 0 and sloping against
+      4. Reversal Structure (20 pts): WaveTrend cross/curl (10) + WT/RSI divergence (10)
+      5. Volume Profile Precision (20 pts): tight VAL/VAH sweet spot, tapering on overextension
     """
-    score = 0
-
-    # 1. VuManChu WaveTrend (0-20 pts)
+    # 1. Oscillator Depth (0-30 pts: WT 12 + RSI 9 + Stoch 9)
+    wt_pts = 0.0
     if wt_status["hit"]:
-        score += 10
-        score += 5 if wt_status["in_zone"] else 2
         wt_extreme = wt_status["hit_value"] if wt_status["hit_value"] is not None else wt_status["current"]
-        if abs(wt_extreme) >= 60.0 or abs(wt_status["current"]) >= 60.0:
-            score += 5
+        wt_depth_val = max(abs(wt_extreme), abs(wt_status["current"]))
+        wt_pts = _linear_scale(wt_depth_val, 45.0, 70.0, 10.0) + (2.0 if wt_status["in_zone"] else 0.0)
 
-    # 2. RSI (14) (0-15 pts)
+    rsi_pts = 0.0
     if rsi_status["hit"]:
-        score += 8
-        if rsi_status["in_zone"]:
-            score += 4
         rsi_val = rsi_status["hit_value"] if rsi_status["hit_value"] is not None else rsi_status["current"]
-        if (is_short and rsi_val >= 75.0) or (not is_short and rsi_val <= 25.0):
-            score += 3
+        rsi_excess = (rsi_val - RSI_UPPER) if is_short else (RSI_LOWER - rsi_val)
+        rsi_pts = _linear_scale(rsi_excess, 0.0, 12.0, 7.0) + (2.0 if rsi_status["in_zone"] else 0.0)
 
-    # 3. Stochastic RSI (K) (0-15 pts)
+    stoch_pts = 0.0
     if stoch_status["hit"]:
-        score += 8
-        if stoch_status["in_zone"]:
-            score += 4
         stoch_val = stoch_status["hit_value"] if stoch_status["hit_value"] is not None else stoch_status["current"]
-        if (is_short and stoch_val >= 90.0) or (not is_short and stoch_val <= 10.0):
-            score += 3
+        stoch_excess = (stoch_val - STOCH_UPPER) if is_short else (STOCH_LOWER - stoch_val)
+        stoch_pts = _linear_scale(stoch_excess, 0.0, 15.0, 7.0) + (2.0 if stoch_status["in_zone"] else 0.0)
 
-    # 4. Market Cipher VWAP (0-15 pts)
+    osc_pts = round(wt_pts + rsi_pts + stoch_pts)
+
+    # 2. Market Cipher VWAP Confirmation (0-15 pts)
     desired_slope = "falling" if is_short else "rising"
+    vwap_pts = 0
     if vwap_status["current"] is not None:
         if vwap_status["crossed_now"] or vwap_status["crossed_in_window"]:
-            score += 15
-        elif vwap_status["slope"] == desired_slope:
-            score += 10
+            vwap_pts = 15
+        elif vwap_status["aligned"] and vwap_status["slope"] == desired_slope:
+            vwap_pts = 10
         elif vwap_status["aligned"]:
-            score += 5
+            vwap_pts = 6
+        elif vwap_status["slope"] == desired_slope:
+            vwap_pts = 5
 
-    # 5. Market Cipher Money Flow (0-15 pts)
+    # 3. Market Cipher Money Flow Alignment (0-15 pts)
+    mfi_pts = 0
     if mfi_status["current"] is not None:
         if mfi_status["aligned"] and (
             mfi_status["crossed_now"] or mfi_status["crossed_in_window"] or mfi_status["slope"] == desired_slope
         ):
-            score += 15
-        elif mfi_status["aligned"] or mfi_status["slope"] == desired_slope:
-            score += 10
+            mfi_pts = 15
+        elif mfi_status["aligned"]:
+            mfi_pts = 10
+        elif mfi_status["slope"] == desired_slope:
+            mfi_pts = 4
 
-    # 6. Volume Profile VAH / VAL (0-20 pts)
+    # 4. Reversal Trigger: WT Cross/Curl (0-10) + WT/RSI Divergence (0-10) = 0-20 pts
+    rev_pts = 0
+    if reversal_status is not None:
+        if reversal_status["wt_cross_in_window"]:
+            rev_pts += 10
+        elif reversal_status["wt_curling"]:
+            rev_pts += 4
+
+        if reversal_status["wt_div"] and reversal_status["rsi_div"]:
+            rev_pts += 10
+        elif reversal_status["wt_div"] or reversal_status["rsi_div"]:
+            rev_pts += 7
+
+    # 5. Volume Profile Precision (0-20 pts)
     if vp_status is not None:
-        if vp_status["zone"] == "near" or (vp_status["zone"] == "beyond" and vp_status["beyond_pct"] <= 3.0):
-            score += 20
+        if vp_status["zone"] == "near" or (vp_status["zone"] == "beyond" and vp_status["beyond_pct"] <= 1.5):
+            vp_pts = 20
         elif vp_status["zone"] == "beyond":
-            score += 14
+            # Smooth linear decay from 20 pts at 1.5% down to 4 pts at 6.5%+ (penalizes runaway extension)
+            vp_pts = round(max(4.0, 20.0 - (vp_status["beyond_pct"] - 1.5) * 3.2))
         elif vp_status["zone"] == "inside":
-            score += 5
+            vp_pts = 4
+        else:
+            vp_pts = 0
     else:
-        score += 10
+        vp_pts = 8
 
-    score = max(0, min(100, int(score)))
-    if score >= 85:
+    score = max(0, min(100, int(osc_pts + vwap_pts + mfi_pts + rev_pts + vp_pts)))
+    if score >= 90:
         grade = "A+"
-    elif score >= 75:
+    elif score >= 78:
         grade = "A"
-    elif score >= 60:
+    elif score >= 62:
         grade = "B"
     else:
         grade = "C"
-    return score, grade
+
+    breakdown = {
+        "osc": int(osc_pts),
+        "vwap": int(vwap_pts),
+        "mfi": int(mfi_pts),
+        "rev": int(rev_pts),
+        "vp": int(vp_pts),
+    }
+    return score, grade, breakdown
+
+
+def build_setup_opinion(
+    wt_status: Dict,
+    rsi_status: Dict,
+    stoch_status: Dict,
+    vwap_status: Dict,
+    mfi_status: Dict,
+    vp_status: Optional[Dict],
+    reversal_status: Dict,
+    setup_score: int,
+    setup_grade: str,
+    is_short: bool,
+) -> str:
+    """Generate a concise, trader-grade 2-sentence opinion explaining why this is a Buy or Short Watch."""
+    wt_val = wt_status["hit_value"] if wt_status["hit_value"] is not None else wt_status["current"]
+    rsi_val = rsi_status["hit_value"] if rsi_status["hit_value"] is not None else rsi_status["current"]
+    deep_ext = abs(wt_val) >= 60.0 or (is_short and rsi_val >= 75.0) or (not is_short and rsi_val <= 25.0)
+
+    # Sentence 1: Core setup thesis (extremes + Volume Profile location + reversal structure)
+    if is_short:
+        lead = "Deep overbought stretch" if deep_ext else "Overbought push"
+    else:
+        lead = "Deep oversold washout" if deep_ext else "Oversold pullback"
+
+    vp_phrase = ""
+    if vp_status is not None:
+        lvl_name = "VAH" if is_short else "VAL"
+        if vp_status["zone"] == "near":
+            vp_phrase = f" rejecting right at {vp_status['label']} {lvl_name}" if is_short else f" testing {vp_status['label']} {lvl_name}"
+        elif vp_status["zone"] == "beyond" and vp_status["beyond_pct"] <= 2.0:
+            vp_phrase = f" sweeping just {'above' if is_short else 'below'} {vp_status['label']} {lvl_name} (SFP zone)"
+        elif vp_status["zone"] == "beyond":
+            vp_phrase = f" extended {vp_status['beyond_pct']:.1f}% {'above' if is_short else 'below'} {lvl_name}"
+
+    rev_parts: List[str] = []
+    if reversal_status["wt_cross_in_window"]:
+        rev_parts.append(f"{'bearish' if is_short else 'bullish'} WT cross")
+    elif reversal_status["wt_curling"]:
+        rev_parts.append("WT curling")
+
+    if reversal_status["wt_div"] and reversal_status["rsi_div"]:
+        rev_parts.append("WT + RSI divergence")
+    elif reversal_status["wt_div"]:
+        rev_parts.append("WT divergence")
+    elif reversal_status["rsi_div"]:
+        rev_parts.append("RSI divergence")
+
+    rev_phrase = f" with {' & '.join(rev_parts)}" if rev_parts else ""
+    sentence_1 = f"{lead}{vp_phrase}{rev_phrase}."
+
+    # Sentence 2: Market Cipher momentum verdict + honest caution/action note
+    desired_slope = "falling" if is_short else "rising"
+    vwap_good = vwap_status["crossed_now"] or vwap_status["crossed_in_window"] or (
+        vwap_status["aligned"] and vwap_status["slope"] == desired_slope
+    )
+    mfi_good = bool(mfi_status["aligned"])
+    cautions: List[str] = []
+
+    if not reversal_status["wt_cross_in_window"]:
+        cautions.append("no WT cross yet")
+    if not mfi_good and mfi_status["current"] is not None:
+        mfi_side = "green" if mfi_status["current"] > 0 else "red"
+        cautions.append(f"Money Flow still {mfi_side}")
+    if vp_status is not None and vp_status["zone"] == "beyond" and vp_status["beyond_pct"] > 3.5:
+        cautions.append("extended past range (don't blindly fade)")
+
+    if setup_grade in ("A+", "A") and vwap_good and mfi_good:
+        sentence_2 = (
+            f"VWAP & Money Flow confirm {'downside' if is_short else 'upside'} momentum — "
+            f"high-conviction {'short' if is_short else 'long'} setup."
+        )
+    elif cautions:
+        sentence_2 = f"Caution: {', '.join(cautions[:2])} — wait for clean 4H confirmation before entry."
+    elif vwap_good:
+        sentence_2 = f"VWAP is turning {'down' if is_short else 'up'} cleanly; watch for continuation on the next 4H close."
+    else:
+        sentence_2 = f"Momentum is starting to stabilize — monitor for a clean {'rejection' if is_short else 'reclaim'} trigger."
+
+    return f"{sentence_1} {sentence_2}"
+
+
+def _evaluate_direction_snapshot(
+    slice_df: pd.DataFrame,
+    vp: Optional[Dict],
+    is_short: bool,
+    lookback_candles: int,
+    timeframe_hours: int,
+) -> Dict:
+    """Evaluate indicators, reversal structure, and strict setup score for a single closed-candle snapshot."""
+    curr = slice_df.iloc[-1]
+    window = slice_df.iloc[-lookback_candles:]
+
+    vwap_cross_mask = _zero_line_cross_mask(slice_df["wt_vwap"], is_short).iloc[-lookback_candles:]
+    mfi_cross_mask = _zero_line_cross_mask(slice_df["mfi"], is_short).iloc[-lookback_candles:]
+
+    if is_short:
+        wt_mask = (window["wt1"] > UPPER_THRESHOLD) | (window["wt2"] > UPPER_THRESHOLD)
+        stoch_mask = window["stoch_k"] > STOCH_UPPER
+        rsi_mask = window["rsi"] > RSI_UPPER
+        wt_extreme_series = window[["wt1", "wt2"]].max(axis=1)
+        mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) < 0.0)
+    else:
+        wt_mask = (window["wt1"] < LOWER_THRESHOLD) | (window["wt2"] < LOWER_THRESHOLD)
+        stoch_mask = window["stoch_k"] < STOCH_LOWER
+        rsi_mask = window["rsi"] < RSI_LOWER
+        wt_extreme_series = window[["wt1", "wt2"]].min(axis=1)
+        mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) > 0.0)
+
+    vp_status = _evaluate_vp_position(float(curr["close"]), vp, is_short, buffer_pct=VP_BUFFER_PCT)
+    vp_ok = True if vp_status is None else vp_status["passes"]
+
+    core_all = bool(wt_mask.any()) and bool(stoch_mask.any()) and bool(rsi_mask.any())
+    if REQUIRE_VP_FILTER:
+        core_all = core_all and vp_ok
+    if REQUIRE_VWAP_CROSS:
+        core_all = core_all and bool(vwap_cross_mask.any())
+    if REQUIRE_MFI_ALIGNED:
+        core_all = core_all and mfi_aligned
+
+    wt_status = _indicator_window_status(wt_mask, wt_extreme_series, timeframe_hours)
+    stoch_status = _indicator_window_status(stoch_mask, window["stoch_k"], timeframe_hours)
+    rsi_status = _indicator_window_status(rsi_mask, window["rsi"], timeframe_hours)
+    vwap_status = _zero_line_status(slice_df["wt_vwap"], vwap_cross_mask, is_short, timeframe_hours)
+    mfi_status = _zero_line_status(slice_df["mfi"], mfi_cross_mask, is_short, timeframe_hours)
+    reversal_status = _detect_reversal_status(slice_df, is_short, lookback_candles, timeframe_hours)
+    setup_score, setup_grade, score_breakdown = calculate_setup_score(
+        wt_status, rsi_status, stoch_status, vwap_status, mfi_status, vp_status, reversal_status, is_short
+    )
+
+    return {
+        "core_all": core_all,
+        "vp_ok": vp_ok,
+        "vwap_crossed_window": bool(vwap_cross_mask.any()),
+        "mfi_aligned": mfi_aligned,
+        "wt_status": wt_status,
+        "stoch_status": stoch_status,
+        "rsi_status": rsi_status,
+        "vwap_status": vwap_status,
+        "mfi_status": mfi_status,
+        "vp_status": vp_status,
+        "reversal_status": reversal_status,
+        "setup_score": setup_score,
+        "setup_grade": setup_grade,
+        "score_breakdown": score_breakdown,
+    }
 
 
 def check_confluence_signals(
@@ -798,11 +1086,9 @@ def check_confluence_signals(
     """
     Detect BUY WATCH and SHORT WATCH signals on closed candles using a rolling lookback window.
     - When REQUIRE_FULL_CONFLUENCE is True: fires once on the first closed candle where all 3
-      core indicators (VuManChu ±45, Stoch RSI 20/80, RSI 30/70) have hit within CONFLUENCE_WINDOW_HOURS.
-    - When REQUIRE_VP_FILTER is True: also requires price to be at/beyond VAL (Buy) or VAH (Short)
-      within VP_BUFFER_PCT on the active Fixed Range Volume Profile.
-    - Optional filters REQUIRE_VWAP_CROSS and REQUIRE_MFI_ALIGNED can tighten triggers further;
-      when False, VWAP and Money Flow are reported as neutral-zone context in Telegram alerts.
+      core indicators (VuManChu ±45, Stoch RSI 20/80, RSI 30/70), Volume Profile, and
+      MIN_ALERT_SCORE are satisfied (so setups upgrading from C -> B/A fire once without spam).
+    - Optional filters REQUIRE_VWAP_CROSS and REQUIRE_MFI_ALIGNED can tighten triggers further.
     """
     lookback_candles = max(1, CONFLUENCE_WINDOW_HOURS // timeframe_hours)
 
@@ -816,11 +1102,9 @@ def check_confluence_signals(
     if any(pd.isna(curr[col]) for col in required_cols):
         return []
 
-    curr_window = closed.iloc[-lookback_candles:]
-    prev_window = closed.iloc[-(lookback_candles + 1):-1]
-
+    prev_closed = closed.iloc[:-1]
     curr_vp = calculate_volume_profile(closed, mode=VP_RANGE_MODE)
-    prev_vp = calculate_volume_profile(closed.iloc[:-1], mode=VP_RANGE_MODE)
+    prev_vp = calculate_volume_profile(prev_closed, mode=VP_RANGE_MODE)
 
     signals: List[Dict] = []
 
@@ -830,97 +1114,72 @@ def check_confluence_signals(
     ]
 
     for direction, is_short in configs:
-        vwap_cross_full = _zero_line_cross_mask(closed["wt_vwap"], is_short)
-        mfi_cross_full = _zero_line_cross_mask(closed["mfi"], is_short)
-        curr_vwap_cross_mask = vwap_cross_full.iloc[-lookback_candles:]
-        prev_vwap_cross_mask = vwap_cross_full.iloc[-(lookback_candles + 1):-1]
-        curr_mfi_cross_mask = mfi_cross_full.iloc[-lookback_candles:]
+        curr_snap = _evaluate_direction_snapshot(closed, curr_vp, is_short, lookback_candles, timeframe_hours)
+        prev_snap = _evaluate_direction_snapshot(prev_closed, prev_vp, is_short, lookback_candles, timeframe_hours)
 
-        curr_vp_status = _evaluate_vp_position(float(curr["close"]), curr_vp, is_short, buffer_pct=VP_BUFFER_PCT)
-        prev_vp_status = _evaluate_vp_position(float(prev["close"]), prev_vp, is_short, buffer_pct=VP_BUFFER_PCT)
-        curr_vp_ok = True if curr_vp_status is None else curr_vp_status["passes"]
-        prev_vp_ok = True if prev_vp_status is None else prev_vp_status["passes"]
+        curr_score_ok = curr_snap["setup_score"] >= MIN_ALERT_SCORE
+        prev_score_ok = prev_snap["setup_score"] >= MIN_ALERT_SCORE
 
         if is_short:
-            curr_wt_mask = (curr_window["wt1"] > UPPER_THRESHOLD) | (curr_window["wt2"] > UPPER_THRESHOLD)
-            prev_wt_mask = (prev_window["wt1"] > UPPER_THRESHOLD) | (prev_window["wt2"] > UPPER_THRESHOLD)
-            curr_stoch_mask = curr_window["stoch_k"] > STOCH_UPPER
-            prev_stoch_mask = prev_window["stoch_k"] > STOCH_UPPER
-            curr_rsi_mask = curr_window["rsi"] > RSI_UPPER
-            prev_rsi_mask = prev_window["rsi"] > RSI_UPPER
-            wt_extreme_series = curr_window[["wt1", "wt2"]].max(axis=1)
             wt_crossed = (
                 (not pd.isna(prev["wt1"]) and prev["wt1"] <= UPPER_THRESHOLD and curr["wt1"] > UPPER_THRESHOLD)
                 or (not pd.isna(prev["wt2"]) and prev["wt2"] <= UPPER_THRESHOLD and curr["wt2"] > UPPER_THRESHOLD)
             )
-            curr_mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) < 0.0)
-            prev_mfi_aligned = (not pd.isna(prev["mfi"])) and (float(prev["mfi"]) < 0.0)
         else:
-            curr_wt_mask = (curr_window["wt1"] < LOWER_THRESHOLD) | (curr_window["wt2"] < LOWER_THRESHOLD)
-            prev_wt_mask = (prev_window["wt1"] < LOWER_THRESHOLD) | (prev_window["wt2"] < LOWER_THRESHOLD)
-            curr_stoch_mask = curr_window["stoch_k"] < STOCH_LOWER
-            prev_stoch_mask = prev_window["stoch_k"] < STOCH_LOWER
-            curr_rsi_mask = curr_window["rsi"] < RSI_LOWER
-            prev_rsi_mask = prev_window["rsi"] < RSI_LOWER
-            wt_extreme_series = curr_window[["wt1", "wt2"]].min(axis=1)
             wt_crossed = (
                 (not pd.isna(prev["wt1"]) and prev["wt1"] >= LOWER_THRESHOLD and curr["wt1"] < LOWER_THRESHOLD)
                 or (not pd.isna(prev["wt2"]) and prev["wt2"] >= LOWER_THRESHOLD and curr["wt2"] < LOWER_THRESHOLD)
             )
-            curr_mfi_aligned = (not pd.isna(curr["mfi"])) and (float(curr["mfi"]) > 0.0)
-            prev_mfi_aligned = (not pd.isna(prev["mfi"])) and (float(prev["mfi"]) > 0.0)
-
-        curr_all = bool(curr_wt_mask.any()) and bool(curr_stoch_mask.any()) and bool(curr_rsi_mask.any())
-        prev_all = bool(prev_wt_mask.any()) and bool(prev_stoch_mask.any()) and bool(prev_rsi_mask.any())
-
-        if REQUIRE_VP_FILTER:
-            curr_all = curr_all and curr_vp_ok
-            prev_all = prev_all and prev_vp_ok
-        if REQUIRE_VWAP_CROSS:
-            curr_all = curr_all and bool(curr_vwap_cross_mask.any())
-            prev_all = prev_all and bool(prev_vwap_cross_mask.any())
-        if REQUIRE_MFI_ALIGNED:
-            curr_all = curr_all and curr_mfi_aligned
-            prev_all = prev_all and prev_mfi_aligned
 
         if REQUIRE_FULL_CONFLUENCE:
-            triggered = curr_all and not prev_all
+            curr_ready = curr_snap["core_all"] and curr_score_ok
+            prev_ready = prev_snap["core_all"] and prev_score_ok
+            triggered = curr_ready and not prev_ready
         else:
-            triggered = wt_crossed
+            triggered = wt_crossed and curr_score_ok
             if REQUIRE_VP_FILTER:
-                triggered = triggered and curr_vp_ok
+                triggered = triggered and curr_snap["vp_ok"]
             if REQUIRE_VWAP_CROSS:
-                triggered = triggered and bool(curr_vwap_cross_mask.any())
+                triggered = triggered and curr_snap["vwap_crossed_window"]
             if REQUIRE_MFI_ALIGNED:
-                triggered = triggered and curr_mfi_aligned
+                triggered = triggered and curr_snap["mfi_aligned"]
 
         if not triggered:
             continue
 
-        wt_status = _indicator_window_status(curr_wt_mask, wt_extreme_series, timeframe_hours)
-        stoch_status = _indicator_window_status(curr_stoch_mask, curr_window["stoch_k"], timeframe_hours)
-        rsi_status = _indicator_window_status(curr_rsi_mask, curr_window["rsi"], timeframe_hours)
-        vwap_status = _zero_line_status(closed["wt_vwap"], curr_vwap_cross_mask, is_short, timeframe_hours)
-        mfi_status = _zero_line_status(closed["mfi"], curr_mfi_cross_mask, is_short, timeframe_hours)
-        setup_score, setup_grade = calculate_setup_score(
-            wt_status, rsi_status, stoch_status, vwap_status, mfi_status, curr_vp_status, is_short
+        opinion = build_setup_opinion(
+            curr_snap["wt_status"],
+            curr_snap["rsi_status"],
+            curr_snap["stoch_status"],
+            curr_snap["vwap_status"],
+            curr_snap["mfi_status"],
+            curr_snap["vp_status"],
+            curr_snap["reversal_status"],
+            curr_snap["setup_score"],
+            curr_snap["setup_grade"],
+            is_short,
         )
 
-        confluence_count = sum(int(s["hit"]) for s in (wt_status, stoch_status, rsi_status))
+        confluence_count = sum(
+            int(s["hit"]) for s in (curr_snap["wt_status"], curr_snap["stoch_status"], curr_snap["rsi_status"])
+        )
         signals.append(
             {
                 "direction": direction,
                 "price": float(curr["close"]),
                 "wt1": float(curr["wt1"]),
                 "wt2": float(curr["wt2"]),
-                "wt_status": wt_status,
-                "stoch_status": stoch_status,
-                "rsi_status": rsi_status,
-                "vwap_status": vwap_status,
-                "mfi_status": mfi_status,
-                "vp_status": curr_vp_status,
-                "setup_score": setup_score,
-                "setup_grade": setup_grade,
+                "wt_status": curr_snap["wt_status"],
+                "stoch_status": curr_snap["stoch_status"],
+                "rsi_status": curr_snap["rsi_status"],
+                "vwap_status": curr_snap["vwap_status"],
+                "mfi_status": curr_snap["mfi_status"],
+                "vp_status": curr_snap["vp_status"],
+                "reversal_status": curr_snap["reversal_status"],
+                "setup_score": curr_snap["setup_score"],
+                "setup_grade": curr_snap["setup_grade"],
+                "score_breakdown": curr_snap["score_breakdown"],
+                "setup_opinion": opinion,
                 "confluence_count": confluence_count,
             }
         )
@@ -1414,7 +1673,14 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
 
     score = signal["setup_score"]
     grade = signal["setup_grade"]
-    score_icon = "⭐️" if score >= 75 else ("✅" if score >= 60 else "⚠️")
+    score_icon = "⭐️" if score >= 78 else ("✅" if score >= 62 else "⚠️")
+
+    bd = signal.get("score_breakdown")
+    if bd is not None:
+        mc_pts = bd["vwap"] + bd["mfi"]
+        breakdown_line = f"<i>Osc {bd['osc']}/30 · MC {mc_pts}/30 · Rev {bd['rev']}/20 · VP {bd['vp']}/20</i>\n"
+    else:
+        breakdown_line = ""
 
     wt_text = f"wt1 {signal['wt1']:.2f} | wt2 {signal['wt2']:.2f}"
     stoch_text = f"{signal['stoch_status']['current']:.2f}"
@@ -1440,6 +1706,13 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
     else:
         vp_block = ""
 
+    opinion = signal.get("setup_opinion", "")
+    if opinion:
+        opinion_title = "Why Short" if is_short else "Why Buy"
+        opinion_block = f"\n──────────────────\n💡 <b>{opinion_title}:</b> {html.escape(opinion)}"
+    else:
+        opinion_block = ""
+
     return (
         f"{emoji} <b>{header_asset} — {direction}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -1447,6 +1720,7 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
         f'<a href="{tv_web_url}">🖥️ Web</a>\n'
         f"<b>Price:</b> {price_str}\n"
         f"<b>Setup Score:</b> {score_icon} {score}% ({grade})\n"
+        f"{breakdown_line}"
         f"──────────────────\n"
         f"<b>Current Readings:</b>\n"
         f"{wt_line}\n"
@@ -1457,6 +1731,7 @@ def format_alert(coin: Dict, timeframe: str, signal: Dict) -> str:
         f"{vwap_line}\n"
         f"{mfi_line}"
         f"{vp_block}"
+        f"{opinion_block}"
     )
 
 
@@ -1469,7 +1744,7 @@ def run_scanner() -> None:
     blofin_instruments = fetch_blofin_instruments()
     logger.info(
         f"Scanning {len(BITFUNDED_PAIRS)} pairs on 4H "
-        f"(full_confluence={REQUIRE_FULL_CONFLUENCE}, "
+        f"(full_confluence={REQUIRE_FULL_CONFLUENCE}, min_score={MIN_ALERT_SCORE}, "
         f"vp_mode={VP_RANGE_MODE}, vp_filter={REQUIRE_VP_FILTER} ±{VP_BUFFER_PCT}%, "
         f"chart_image={SEND_CHART_IMAGE}, "
         f"vwap_filter={REQUIRE_VWAP_CROSS}, mfi_filter={REQUIRE_MFI_ALIGNED})..."

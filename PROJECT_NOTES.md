@@ -27,8 +27,10 @@ An automated Python scanner scheduled via GitHub Actions that scans the exact **
   - Supports three range modes via `VP_RANGE_MODE`: `"swing"` (default — auto-anchored from the major swing high/low within the last 30 days / `180` 4H candles), `"prev_week"` (completed Mon–Sun UTC week), and `"rolling"` (`VP_ROLLING_CANDLES = 180` / 30 days).
   - **Hard Filter (`REQUIRE_VP_FILTER = True`, `VP_BUFFER_PCT = 1.5`):** Requires price to be at/below `VAL + 1.5%` for Buy Watch or at/above `VAH - 1.5%` for Short Watch, filtering out mid-range Value Area chop while catching SFP sweeps.
   - **Chart Snapshot (`SEND_CHART_IMAGE = True`):** Renders a dark-mode 4H PNG (`matplotlib`) with candlesticks, shaded swing range, horizontal Volume Profile bars (`VAL`/`POC`/`VAH`), and synced VuManChu Cipher B bottom panel, attached directly to Telegram alerts alongside the exact anchor UTC range dates.
-- **Setup Confluence Score (`0–100%`, Grades `A+` / `A` / `B` / `C`):**
-  - Transparent 100-point confluence rating across WaveTrend (`20`), RSI (`15`), Stoch RSI (`15`), VWAP (`15`), Money Flow (`15`), and Volume Profile location (`20`).
+- **Strict Setup Confluence Score (`0–100%`, Grades `A+` `≥90` / `A` `78–89` / `B` `62–77` / `C` `<62`):**
+  - Continuous, anti-inflation 5-pillar model: Oscillator Depth (`30`), VWAP Confirmation (`15`), Money Flow Alignment (`15`), Reversal Structure (`20` — WT cross/curl + confirmed 5-bar fractal WT/RSI divergences), and Volume Profile Precision (`20`, tapering smoothly on overextension).
+  - **Minimum Score Filter (`MIN_ALERT_SCORE = 62`):** Mutes weak `C` setups (`< 62%`) while edge-triggering once if a setup upgrades from `C` to `B`/`A`/`A+`.
+  - **Setup Opinion (`💡 Why Buy` / `💡 Why Short`):** Each Telegram alert includes a concise 2-sentence plain-English thesis explaining the setup's confluence strengths and any remaining caution (e.g., missing WT cross, opposing Money Flow, or range overextension).
 - **Confluence Rule:** `CONFLUENCE_WINDOW_HOURS = 12` (`3` closed candles on 4H) with `REQUIRE_FULL_CONFLUENCE = True` by default—fires once on the first closed 4H candle where all 3 core indicators have hit their barriers within the last 12 hours (and Volume Profile passes).
 - **Timeframe:** 4H only
 - **Manual Charting Context:** Used alongside TradingView (logarithmic charts), VuManChu VWAP & Money Flow, Fixed Range Volume Profile, RSI divergences, Bitcoin Open Interest, and Swing Failure Patterns (SFPs).
